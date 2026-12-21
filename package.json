@@ -1,0 +1,15 @@
+{
+  "name": "swiggy-campus-concierge",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Swiggy Campus Concierge — Food for Thought Challenge 2.0 prototype",
+  "scripts": {
+    "install:all": "npm --prefix server install && npm --prefix client install",
+    "dev:server": "node --env-file-if-exists=.env --watch server/index.js",
+    "dev:client": "npm --prefix client run dev",
+    "dev": "node scripts/dev.mjs",
+    "build": "npm --prefix client run build",
+    "start": "node --env-file-if-exists=.env server/index.js",
+    "test": "node --test server/planner.test.js"
+  }
+}
