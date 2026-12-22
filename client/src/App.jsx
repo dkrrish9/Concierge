@@ -55,6 +55,11 @@ const PILL_NEUTRAL = `${PILL_BASE} border-rose-border bg-white text-ink-muted`;
 
 function formatTokenCountdown(msRemaining) {
   const totalSec = Math.max(0, Math.floor(msRemaining / 1000));
+  if (totalSec >= 86400) {
+    const days = Math.floor(totalSec / 86400);
+    const hrs = Math.floor((totalSec % 86400) / 3600);
+    return `${days}d ${hrs}h`;
+  }
   if (totalSec >= 3600) {
     const hrs = Math.floor(totalSec / 3600);
     const mins = Math.floor((totalSec % 3600) / 60);
@@ -890,7 +895,7 @@ export default function App() {
                   {isLive && remainingMs !== null && (
                     <span
                       className="font-mono text-[0.7rem] opacity-85"
-                      title="Swiggy OAuth token time remaining"
+                      title={`Swiggy OAuth token expires ${new Date(status.expiresAt).toLocaleString('en-IN')}`}
                     >
                       · {formatTokenCountdown(remainingMs)}
                     </span>
