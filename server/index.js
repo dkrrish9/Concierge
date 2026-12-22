@@ -9,10 +9,20 @@ import {
   callMcpTool,
   completeOAuthFlow,
   disconnectMcp,
+  getEffectiveAddresses,
   getMcpStatus,
+  hasLiveAddressesLoaded,
+  isServerLive,
+  listMcpTools,
   startOAuthFlow,
+  syncLiveAddresses,
 } from './mcp.js';
-import { getGeminiStatus, orchestrateConciergePlan } from './gemini.js';
+import {
+  buildLocationArgs,
+  getGeminiStatus,
+  orchestrateConciergePlan,
+  parseLiveFoodCartResponse,
+} from './gemini.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MAX_TRACE = 200;
@@ -187,7 +197,7 @@ function createInitialSession() {
       serverModes,
     ),
     trace: [],
-    approvals,
+    approvals: { ...approvals, foodKitchens: {} },
     resolvedAddresses: { food: null, im: null },
   };
 }
@@ -196,19 +206,27 @@ function createInitialSession() {
 let currentSession = createInitialSession();
 const approveInFlight = new WeakMap();
 
-app.get('/api/health', (_req, res) => {
+app.get('/api/health', async (_req, res) => {
+  if ((isServerLive('food') || isServerLive('im')) && !hasLiveAddressesLoaded()) {
+    await syncLiveAddresses().catch(() => {});
+  }
+  const { addresses, source: addressSource, liveCount: liveAddressCount } = getEffectiveAddresses();
   res.json({
     ok: true,
     gemini: getGeminiStatus(),
     mcp: getMcpStatus(),
-    addresses: CAMPUS_ADDRESSES,
+    addresses,
+    addressSource,
+    liveAddressCount,
   });
 });
 
 app.get('/api/preset', (_req, res) => {
+  const { addresses, source: addressSource } = getEffectiveAddresses();
   res.json({
     preset: DEFAULT_PRESET,
-    addresses: CAMPUS_ADDRESSES,
+    addresses,
+    addressSource,
     presets: [
       DEFAULT_PRESET,
       {
@@ -248,7 +266,7 @@ app.post('/api/plan', requireSameOrigin, async (req, res) => {
     const result = await orchestrateConciergePlan(rawInput, { usePrompt: usePrompt === true });
     const mcp = getMcpStatus();
     const serverModes = getServerModes(mcp);
-    const approvals = { food: null, im: null };
+    const approvals = { food: null, im: null, foodKitchens: {} };
     const nextSession = {
       ...result,
       invoicePack: buildInvoicePack(
@@ -265,8 +283,11 @@ app.post('/api/plan', requireSameOrigin, async (req, res) => {
     appendTrace(nextSession, Array.isArray(result.trace) ? result.trace : []);
     currentSession = nextSession;
 
+    const { addresses, source: addressSource } = getEffectiveAddresses();
     res.json({
       ...result,
+      addresses: result.addresses || addresses,
+      addressSource: result.addressSource || addressSource,
       trace: nextSession.trace,
       invoicePack: nextSession.invoicePack,
       approvals: nextSession.approvals,
@@ -333,30 +354,46 @@ async function handleCartApprove(server, req, res, next) {
   const addressId =
     mcpStatus[server].mode === 'live' ? resolvedAddressId : plan.input.campusDropPoint;
 
+  const isSequential =
+    server === 'food' &&
+    Boolean(foodCart?.sequentialStaging && foodCart.restaurants.length > 1);
+  const restaurantIndex =
+    isSequential && req.body.restaurantIndex !== undefined
+      ? Number(req.body.restaurantIndex)
+      : null;
+  const targetRestaurants =
+    isSequential && restaurantIndex !== null && foodCart.restaurants[restaurantIndex]
+      ? [foodCart.restaurants[restaurantIndex]]
+      : foodCart.restaurants;
+
   const tool = server === 'food' ? 'place_food_order' : 'checkout';
   const args =
     server === 'food'
-      ? {
-          addressId,
-          restaurants: foodCart.restaurants.map((r) => ({
-            restaurantId: r.restaurantId,
-            boxCount: r.boxCount,
-            total: r.bill.total,
-          })),
-          scheduledSlot: foodCart.slot.label,
-          totalAmount: foodCart.bill.total,
-        }
-      : {
-          addressId,
-          storeId: imCart.store.storeId,
-          items: imCart.items.map((i) => ({
-            spinId: i.spinId,
-            skuId: i.skuId,
-            quantity: i.quantity,
-          })),
-          scheduledSlot: imCart.slot.label,
-          totalAmount: imCart.bill.total,
-        };
+      ? mcpStatus[server].mode === 'live' && plan.input.address?.source === 'live'
+        ? { addressId }
+        : {
+            addressId,
+            restaurants: targetRestaurants.map((r) => ({
+              restaurantId: r.restaurantId,
+              boxCount: r.boxCount,
+              total: r.bill.total,
+            })),
+            scheduledSlot: foodCart.slot.label,
+            totalAmount: targetRestaurants.reduce((s, r) => s + r.bill.total, 0),
+          }
+      : mcpStatus[server].mode === 'live' && plan.input.address?.source === 'live'
+        ? { addressId }
+        : {
+            addressId,
+            storeId: imCart.store.storeId,
+            items: imCart.items.map((i) => ({
+              spinId: i.spinId,
+              skuId: i.skuId,
+              quantity: i.quantity,
+            })),
+            scheduledSlot: imCart.slot.label,
+            totalAmount: imCart.bill.total,
+          };
   const scheduledSlot = server === 'food' ? foodCart.slot.label : imCart.slot.label;
 
   inFlightSet.add(server);
@@ -456,7 +493,32 @@ async function handleCartApprove(server, req, res, next) {
       };
     }
 
-    sessionRef.approvals[server] = approval;
+    if (isSequential && restaurantIndex !== null) {
+      sessionRef.approvals.foodKitchens = {
+        ...(sessionRef.approvals.foodKitchens || {}),
+        [restaurantIndex]: approval,
+      };
+      if (approval.approved && foodCart.restaurants[restaurantIndex]) {
+        foodCart.restaurants[restaurantIndex].stageStatus = 'ordered';
+      }
+      const allApproved = foodCart.restaurants.every(
+        (_, idx) => sessionRef.approvals.foodKitchens?.[idx]?.approved,
+      );
+      if (allApproved) {
+        sessionRef.approvals.food = {
+          approved: true,
+          status: approval.status,
+          mode: approval.mode,
+          orderIds: foodCart.restaurants.flatMap(
+            (_, idx) => sessionRef.approvals.foodKitchens[idx]?.orderIds || [],
+          ),
+          scheduledSlot,
+          approvedAt,
+        };
+      }
+    } else {
+      sessionRef.approvals[server] = approval;
+    }
     appendTrace(sessionRef, trace);
     const updatedServerModes = getServerModes();
     sessionRef.invoicePack = buildInvoicePack(
@@ -470,6 +532,7 @@ async function handleCartApprove(server, req, res, next) {
     res.json({
       approval,
       trace,
+      foodCart: sessionRef.foodCart,
       invoicePack: sessionRef.invoicePack,
       approvals: sessionRef.approvals,
       serverModes: updatedServerModes,
@@ -563,11 +626,79 @@ app.get('/api/oauth/:server/callback', async (req, res) => {
   }
 });
 
+// Option A sequential staging for live Swiggy Food MCP (1 restaurant per cart).
+app.post('/api/cart/food/stage/:index', requireSameOrigin, async (req, res, next) => {
+  try {
+    const index = Number(req.params.index);
+    const sessionRef = currentSession;
+    const { foodCart, plan } = sessionRef;
+    const kitchen = foodCart?.restaurants?.[index];
+    if (!Number.isInteger(index) || !kitchen) {
+      return res.status(400).json({ error: `Invalid kitchen index: ${req.params.index}` });
+    }
+    if (!isServerLive('food')) {
+      return res.status(400).json({ error: 'Food MCP is not connected.' });
+    }
+
+    const trace = [];
+    const stageRes = await callMcpTool(
+      'food',
+      'update_food_cart',
+      {
+        restaurantId: kitchen.restaurantId,
+        restaurantName: kitchen.name,
+        ...buildLocationArgs(plan.input.address),
+        cartItems: kitchen.items.map((i) => ({
+          menu_item_id: String(i.menuItemId),
+          quantity: i.quantity,
+        })),
+      },
+      trace,
+    );
+    const ok = trace[0]?.mode === 'live';
+    const toolError = ok ? null : trace[0]?.response?.fallbackError || 'Live Food cart staging failed.';
+
+    foodCart.restaurants.forEach((r, idx) => {
+      if (idx === index) {
+        r.stageStatus = ok ? 'staged' : 'error';
+        r.stageError = toolError;
+        if (ok) r.liveSwiggyCart = parseLiveFoodCartResponse(stageRes);
+      } else if (r.stageStatus === 'staged' && !sessionRef.approvals?.foodKitchens?.[idx]?.approved) {
+        r.stageStatus = 'queued';
+      }
+    });
+
+    appendTrace(sessionRef, trace);
+    res.json({ ok, foodCart, trace, stagedIndex: index, toolError });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/mcp/:server/tools', async (req, res) => {
+  const server = req.params.server;
+  try {
+    assertValidServer(server);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+  if (!isServerLive(server)) {
+    return res.status(400).json({ error: `${server} MCP is not connected.` });
+  }
+  try {
+    const result = await listMcpTools(server);
+    res.json({ server, tools: result?.tools || [], raw: result });
+  } catch (err) {
+    res.status(502).json({ error: err.message });
+  }
+});
+
 app.post('/api/oauth/:server/disconnect', requireSameOrigin, (req, res) => {
   try {
     assertValidServer(req.params.server);
     disconnectMcp(req.params.server);
-    res.json({ ok: true, mcp: getMcpStatus() });
+    const { addresses, source: addressSource } = getEffectiveAddresses();
+    res.json({ ok: true, mcp: getMcpStatus(), addresses, addressSource });
   } catch (err) {
     const status =
       Number.isInteger(err?.status) && err.status >= 400 && err.status <= 499 ? err.status : 400;

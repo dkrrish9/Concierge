@@ -75,7 +75,7 @@ function parseStrictNumber(value, defaultValue, fieldLabel) {
   return num;
 }
 
-export function validateEventInput(raw = {}) {
+export function validateEventInput(raw = {}, options = {}) {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new ValidationError('Event input must be a JSON object.');
   }
@@ -102,16 +102,20 @@ export function validateEventInput(raw = {}) {
     raw.targetTime === undefined ? DEFAULT_PRESET.targetTime : raw.targetTime,
   );
 
-  let address = CAMPUS_ADDRESSES[0];
+  const pool =
+    Array.isArray(options?.addresses) && options.addresses.length > 0
+      ? options.addresses
+      : CAMPUS_ADDRESSES;
+  let address = pool[0];
   if (raw.campusDropPoint !== undefined) {
     if (typeof raw.campusDropPoint !== 'string') {
       throw new ValidationError('Campus drop point must be a valid address ID.');
     }
     const trimmed = raw.campusDropPoint.trim();
     if (trimmed) {
-      const matched = CAMPUS_ADDRESSES.find(
-        (a) => a.addressId === trimmed || a.label === trimmed,
-      );
+      const matched =
+        pool.find((a) => a.addressId === trimmed || a.label === trimmed) ||
+        CAMPUS_ADDRESSES.find((a) => a.addressId === trimmed || a.label === trimmed);
       if (!matched) {
         throw new ValidationError(`Unknown campus drop point: ${trimmed}.`);
       }
@@ -298,17 +302,22 @@ export function parsePromptFallback(prompt, baseInput = DEFAULT_PRESET) {
   return out;
 }
 
-function buildInstamartCart(headcount, includeAllExtras = true) {
-  const activeSkus = includeAllExtras
-    ? INSTAMART_SKUS
-    : INSTAMART_SKUS.filter((s) =>
-        ['spin_water_bisleri_48', 'spin_plates_areca_50', 'spin_cups_paper_100', 'spin_cutlery_eco_100'].includes(
-          s.spinId,
-        ),
-      );
+function buildInstamartCart(headcount, includeAllExtras = true, { liveSkus = null, liveStore = null } = {}) {
+  const hasLive = Array.isArray(liveSkus) && liveSkus.length > 0;
+  const activeSkus = hasLive
+    ? liveSkus
+    : includeAllExtras
+      ? INSTAMART_SKUS
+      : INSTAMART_SKUS.filter((s) =>
+          ['spin_water_bisleri_48', 'spin_plates_areca_50', 'spin_cups_paper_100', 'spin_cutlery_eco_100'].includes(
+            s.spinId,
+          ),
+        );
 
   const items = activeSkus.map((sku) => {
-    const qty = Math.ceil(headcount / sku.packSize);
+    const packSize = Math.max(1, Number(sku.packSize || 1));
+    const qty = Math.ceil(headcount / packSize);
+    const liveCartQuantity = hasLive ? Math.max(1, Math.min(qty, Number(sku.maxQty || 10))) : qty;
     const lineSubtotal = round2(qty * sku.price);
     const gstAmount = round2(lineSubtotal * sku.gstRate);
     return {
@@ -316,30 +325,36 @@ function buildInstamartCart(headcount, includeAllExtras = true) {
       skuId: sku.skuId,
       name: sku.name,
       category: sku.category,
-      packSize: sku.packSize,
-      unitLabel: sku.unitLabel,
+      packSize,
+      unitLabel: sku.unitLabel || 'pack',
       quantity: qty,
-      unitsCovered: qty * sku.packSize,
+      liveCartQuantity,
+      unitsCovered: qty * packSize,
       unitPrice: sku.price,
-      hsn: sku.hsn,
-      gstRate: sku.gstRate,
+      hsn: sku.hsn || '2106',
+      gstRate: sku.gstRate ?? 0.12,
       allergens: Array.isArray(sku.allergens) ? [...sku.allergens] : [],
       lineSubtotal,
       gstAmount,
       lineTotal: round2(lineSubtotal + gstAmount),
+      isLive: Boolean(hasLive),
     };
   });
 
   const subtotal = round2(items.reduce((s, i) => s + i.lineSubtotal, 0));
   const gst = roundRupee(items.reduce((s, i) => s + i.gstAmount, 0));
-  const handlingFee = INSTAMART_DARK_STORE.handlingFee;
+  const store = hasLive
+    ? liveStore || { ...INSTAMART_DARK_STORE, storeId: 'im_live', name: 'Swiggy Instamart (Live)' }
+    : INSTAMART_DARK_STORE;
+  const handlingFee = store.handlingFee ?? INSTAMART_DARK_STORE.handlingFee;
   const deliveryFee = subtotal >= 999 ? 0 : 35;
   const total = roundRupee(subtotal + gst + handlingFee + deliveryFee);
 
   return {
     server: 'im',
     endpoint: 'mcp.swiggy.com/im',
-    store: INSTAMART_DARK_STORE,
+    dataSource: hasLive ? 'live' : 'simulated',
+    store,
     items,
     bill: {
       subtotal: roundRupee(subtotal),
@@ -354,15 +369,19 @@ function buildInstamartCart(headcount, includeAllExtras = true) {
   };
 }
 
-function buildRestaurantSplit(vegBoxes, nonVegBoxes, tier) {
-  const pool = FOOD_RESTAURANTS.filter((r) => r.tier === tier && r.availabilityStatus === 'OPEN');
-  if (!pool.length) {
+function buildRestaurantSplit(vegBoxes, nonVegBoxes, tier, { liveRestaurants = null } = {}) {
+  const hasLive = Array.isArray(liveRestaurants) && liveRestaurants.length > 0;
+  const pool = hasLive
+    ? liveRestaurants.filter((r) => r.availabilityStatus === 'OPEN')
+    : FOOD_RESTAURANTS.filter((r) => r.tier === tier && r.availabilityStatus === 'OPEN');
+  const effectivePool = pool.length ? pool : hasLive ? liveRestaurants : [];
+  if (!effectivePool.length) {
     throw new ValidationError(`No open restaurants available for tier "${tier}".`);
   }
   const totalBoxes = vegBoxes + nonVegBoxes;
   // PLN-05: Delivery fee waiver (≥ ₹5,000) applies per kitchen, creating a cliff on value tier at 80 → 81 boxes.
-  const useTwo = totalBoxes > 80 && pool.length >= 2;
-  const chosen = useTwo ? [pool[0], pool[1]] : [pool[0]];
+  const useTwo = totalBoxes > 80 && effectivePool.length >= 2;
+  const chosen = useTwo ? [effectivePool[0], effectivePool[1]] : [effectivePool[0]];
 
   // PLN-05: ceil/ceil on chosen[0] intentionally preserved to match Preset 1 (53V+23NV / 52V+22NV) in DEMO_AND_FACTS.md & Slide 3.
   const allocations = useTwo
@@ -388,7 +407,11 @@ function buildRestaurantSplit(vegBoxes, nonVegBoxes, tier) {
 
   for (const alloc of allocations) {
     const boxCount = alloc.vegQty + alloc.nonVegQty;
-    if (boxCount > alloc.restaurant.maxBoxesPerSlot) {
+    if (
+      !hasLive &&
+      alloc.restaurant.maxBoxesPerSlot &&
+      boxCount > alloc.restaurant.maxBoxesPerSlot
+    ) {
       throw new ValidationError(
         `${alloc.restaurant.name} exceeds slot capacity (${boxCount} > ${alloc.restaurant.maxBoxesPerSlot} boxes).`,
       );
@@ -400,19 +423,27 @@ function buildRestaurantSplit(vegBoxes, nonVegBoxes, tier) {
     .map(({ restaurant, vegQty, nonVegQty }) => {
       const boxCount = vegQty + nonVegQty;
       const items = [];
-      if (vegQty > 0) {
+      if (vegQty > 0 && nonVegQty > 0 && restaurant.vegBox.menuItemId === restaurant.nonVegBox.menuItemId) {
         items.push({
           ...restaurant.vegBox,
-          quantity: vegQty,
-          lineSubtotal: round2(vegQty * restaurant.vegBox.price),
+          quantity: boxCount,
+          lineSubtotal: round2(boxCount * restaurant.vegBox.price),
         });
-      }
-      if (nonVegQty > 0) {
-        items.push({
-          ...restaurant.nonVegBox,
-          quantity: nonVegQty,
-          lineSubtotal: round2(nonVegQty * restaurant.nonVegBox.price),
-        });
+      } else {
+        if (vegQty > 0) {
+          items.push({
+            ...restaurant.vegBox,
+            quantity: vegQty,
+            lineSubtotal: round2(vegQty * restaurant.vegBox.price),
+          });
+        }
+        if (nonVegQty > 0) {
+          items.push({
+            ...restaurant.nonVegBox,
+            quantity: nonVegQty,
+            lineSubtotal: round2(nonVegQty * restaurant.nonVegBox.price),
+          });
+        }
       }
       const subtotal = round2(items.reduce((s, i) => s + i.lineSubtotal, 0));
       const packaging = round2(boxCount * restaurant.packagingPerBox);
@@ -463,6 +494,7 @@ function buildRestaurantSplit(vegBoxes, nonVegBoxes, tier) {
   return {
     server: 'food',
     endpoint: 'mcp.swiggy.com/food',
+    dataSource: hasLive ? 'live' : 'simulated',
     restaurants: orders,
     bill,
     totalBoxes: orders.reduce((s, o) => s + o.boxCount, 0),
@@ -471,24 +503,33 @@ function buildRestaurantSplit(vegBoxes, nonVegBoxes, tier) {
   };
 }
 
-export function computePlan(rawInput = {}) {
-  const input = validateEventInput(rawInput);
+export function computePlan(rawInput = {}, options = {}) {
+  const input = validateEventInput(rawInput, { addresses: options.addresses });
   const totalCap = input.headcount * input.budgetPerHead;
   const vegBoxes = Math.round((input.headcount * input.vegPercent) / 100);
   const nonVegBoxes = input.headcount - vegBoxes;
+  const hasLiveFood = Array.isArray(options.liveRestaurants) && options.liveRestaurants.length > 0;
+  const hasLiveIm = Array.isArray(options.liveSkus) && options.liveSkus.length > 0;
 
   // Deterministic tier selection from highest quality that fits inside the total cap.
-  const candidates = [
-    { tier: 'premium', fullIm: true },
-    { tier: 'standard', fullIm: true },
-    { tier: 'value', fullIm: true },
-    { tier: 'value', fullIm: false },
-  ];
+  const candidates = hasLiveFood
+    ? [{ tier: 'live', fullIm: true }]
+    : [
+        { tier: 'premium', fullIm: true },
+        { tier: 'standard', fullIm: true },
+        { tier: 'value', fullIm: true },
+        { tier: 'value', fullIm: false },
+      ];
 
   let picked = null;
   for (const c of candidates) {
-    const foodCart = buildRestaurantSplit(vegBoxes, nonVegBoxes, c.tier);
-    const imCart = buildInstamartCart(input.headcount, c.fullIm);
+    const foodCart = buildRestaurantSplit(vegBoxes, nonVegBoxes, c.tier, {
+      liveRestaurants: hasLiveFood ? options.liveRestaurants : null,
+    });
+    const imCart = buildInstamartCart(input.headcount, c.fullIm, {
+      liveSkus: hasLiveIm ? options.liveSkus : null,
+      liveStore: options.liveStore || null,
+    });
     const grandTotal = foodCart.bill.total + imCart.bill.total;
     if (grandTotal <= totalCap || c === candidates[candidates.length - 1]) {
       picked = { ...c, foodCart, imCart, grandTotal };

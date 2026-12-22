@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Terminal, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Copy, Terminal, X } from 'lucide-react';
 
 const FILTERS = [
   { id: 'all', label: 'All' },
@@ -65,6 +65,16 @@ function formatTimestamp(ts) {
 export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
   const [filter, setFilter] = useState('all');
   const [expanded, setExpanded] = useState({});
+  const [copiedId, setCopiedId] = useState(null);
+  const copyEntry = async (entry, payload) => {
+    try {
+      await navigator.clipboard.writeText(safeStringify(payload));
+      setCopiedId(entry.id);
+      setTimeout(() => setCopiedId((cur) => (cur === entry.id ? null : cur)), 1500);
+    } catch {
+      // Clipboard blocked
+    }
+  };
   const dialogRef = useRef(null);
   const closeBtnRef = useRef(null);
   const onCloseRef = useRef(onClose);
@@ -197,7 +207,7 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 px-5 py-2.5">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-white/8 px-5 py-2.5">
           <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter trace entries">
             {FILTERS.map((f) => {
               const count =
@@ -229,7 +239,7 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
           </button>
         </div>
 
-        <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto px-4 pt-3.5 pb-4">
+        <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-4 pt-3.5 pb-4">
           {filtered.length === 0 ? (
             <p className="text-[0.84rem] text-[#cbb1ba]">
               {trace.length === 0
@@ -296,13 +306,29 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
                     </div>
                   </button>
                   {isOpen && (
-                    <pre
-                      id={panelId}
-                      tabIndex={0}
-                      className="m-0 max-h-65 overflow-y-auto whitespace-pre-wrap break-words border-t border-white/10 bg-[#12090d] px-3 py-2.5 font-mono text-[0.69rem] text-[#f0dbe2]"
-                    >
-                      {safeStringify(payload)}
-                    </pre>
+                    <>
+                      <div className="flex justify-end border-t border-white/10 bg-[#12090d] px-3 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => copyEntry(entry, payload)}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-0.5 text-[0.68rem] font-semibold text-[#e6ced6] hover:bg-white/15"
+                        >
+                          {copiedId === entry.id ? (
+                            <Check size={11} aria-hidden="true" />
+                          ) : (
+                            <Copy size={11} aria-hidden="true" />
+                          )}
+                          {copiedId === entry.id ? 'Copied' : 'Copy JSON'}
+                        </button>
+                      </div>
+                      <pre
+                        id={panelId}
+                        tabIndex={0}
+                        className="m-0 max-h-96 overflow-auto whitespace-pre-wrap break-words bg-[#12090d] px-3 py-2.5 font-mono text-[0.69rem] text-[#f0dbe2]"
+                      >
+                        {safeStringify(payload)}
+                      </pre>
+                    </>
                   )}
                 </div>
               );

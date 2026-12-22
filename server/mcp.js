@@ -43,6 +43,79 @@ const sessions = {
 
 const pendingPkce = new Map();
 const dcrInFlight = new Map();
+const IS_TEST_ENV =
+  process.execArgv.includes('--test') || Boolean(process.env.NODE_TEST_CONTEXT);
+const MIN_LIVE_CALL_GAP_MS = IS_TEST_ENV ? 0 : 550;
+const LIVE_SEARCH_TTL_MS = 5 * 60 * 1000;
+const liveSearchCache = new Map();
+let liveAddresses = [];
+let liveAddressMeta = { source: 'simulated', liveCount: 0, server: null };
+let liveCallQueue = Promise.resolve();
+let lastLiveCallAt = 0;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function enqueueLiveRequest(fn) {
+  const run = liveCallQueue.then(async () => {
+    const waitMs = Math.max(0, MIN_LIVE_CALL_GAP_MS - (Date.now() - lastLiveCallAt));
+    if (waitMs > 0) await sleep(waitMs);
+    try {
+      return await fn();
+    } finally {
+      lastLiveCallAt = Date.now();
+    }
+  });
+  liveCallQueue = run.catch(() => {});
+  return run;
+}
+
+export function isServerLive(server) {
+  return Boolean(sessions[server]?.accessToken);
+}
+
+export function getCachedLiveSearch(key) {
+  const entry = liveSearchCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt > LIVE_SEARCH_TTL_MS) {
+    liveSearchCache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+export function setCachedLiveSearch(key, value) {
+  liveSearchCache.set(key, { value, cachedAt: Date.now() });
+}
+
+export function clearLiveSearchCache(prefix = '') {
+  if (!prefix) {
+    liveSearchCache.clear();
+    return;
+  }
+  for (const k of liveSearchCache.keys()) {
+    if (k.startsWith(prefix)) liveSearchCache.delete(k);
+  }
+}
+
+export function hasLiveAddressesLoaded() {
+  return liveAddressMeta.source === 'live' || liveAddressMeta.source === 'live-empty';
+}
+
+export function getEffectiveAddresses() {
+  if (!sessions.food.accessToken && !sessions.im.accessToken) {
+    return { addresses: CAMPUS_ADDRESSES, source: 'simulated', liveCount: 0 };
+  }
+  if (liveAddresses.length > 0) {
+    return { addresses: liveAddresses, source: 'live', liveCount: liveAddresses.length };
+  }
+  return {
+    addresses: CAMPUS_ADDRESSES,
+    source: liveAddressMeta.source === 'live-empty' ? 'live-empty' : 'simulated',
+    liveCount: 0,
+  };
+}
 
 function httpError(message, status = 400) {
   const err = new Error(message);
@@ -81,6 +154,11 @@ function clearAuthSession(server) {
   sess.mcpSessionId = null;
   sess.initialized = false;
   sess.connectedAt = null;
+  clearLiveSearchCache(`${server}:`);
+  if ((!sessions.food.accessToken && !sessions.im.accessToken) || liveAddressMeta.server === server) {
+    liveAddresses = [];
+    liveAddressMeta = { source: 'simulated', liveCount: 0, server: null };
+  }
 }
 
 function prunePendingPkce(now = Date.now()) {
@@ -178,7 +256,21 @@ async function discoverOAuth() {
   }
   const meta = await res.json();
   if (meta?.issuer !== undefined) {
-    if (typeof meta.issuer !== 'string' || meta.issuer.replace(/\/+$/, '') !== OAUTH_ORIGIN) {
+    if (typeof meta.issuer !== 'string') {
+      throw new Error('OAuth discovery issuer mismatch.');
+    }
+    let parsedIssuer;
+    try {
+      parsedIssuer = new URL(meta.issuer);
+    } catch {
+      throw new Error('OAuth discovery issuer mismatch.');
+    }
+    const normalizedIssuerPath = parsedIssuer.pathname.replace(/\/+$/, '');
+    if (
+      parsedIssuer.protocol !== 'https:' ||
+      parsedIssuer.origin !== OAUTH_ORIGIN ||
+      (normalizedIssuerPath !== '' && normalizedIssuerPath !== '/auth')
+    ) {
       throw new Error('OAuth discovery issuer mismatch.');
     }
   }
@@ -337,6 +429,9 @@ export async function completeOAuthFlow(server, code, state, expectedState) {
   sessions[server].connectedAt = new Date().toISOString();
   sessions[server].mcpSessionId = null;
   sessions[server].initialized = false;
+  if (!IS_TEST_ENV) {
+    await syncLiveAddresses(server).catch(() => {});
+  }
 }
 
 function idsMatch(a, b) {
@@ -441,6 +536,102 @@ function extractCandidateObjects(result) {
   return candidates;
 }
 
+export function extractMcpPayload(result) {
+  if (result?.structuredContent !== undefined) return result.structuredContent;
+  if (Array.isArray(result?.content)) {
+    const text = result.content
+      .filter((c) => c?.type === 'text' && typeof c.text === 'string')
+      .map((c) => c.text)
+      .join('\n')
+      .trim();
+    if (!text) return result;
+    try {
+      return JSON.parse(text);
+    } catch {
+      return text;
+    }
+  }
+  return result;
+}
+
+export function normalizeSwiggyAddresses(result) {
+  const rawList = extractAddresses(result);
+  return rawList.map((a) => {
+    const line =
+      [a.addressLine, a.addressLine2, a.area || a.locality, a.city]
+        .filter(Boolean)
+        .join(', ') ||
+      a.address ||
+      a.fullAddress ||
+      a.deliveryAddress ||
+      'Saved Swiggy Address';
+    return {
+      addressId: a.addressId,
+      label:
+        a.annotation ||
+        a.addressTag ||
+        a.tag ||
+        a.label ||
+        a.addressCategory ||
+        'Saved Swiggy Address',
+      line,
+      landmark: a.landmark || '',
+      lat: Number(a.lat ?? a.latitude) || null,
+      lng: Number(a.lng ?? a.longitude) || null,
+      source: 'live',
+    };
+  });
+}
+
+export function updateLiveAddressesFromResult(server, result) {
+  const normalized = normalizeSwiggyAddresses(result);
+  liveAddresses = normalized;
+  liveAddressMeta = {
+    source: normalized.length ? 'live' : 'live-empty',
+    liveCount: normalized.length,
+    server,
+  };
+  return getEffectiveAddresses();
+}
+
+export async function syncLiveAddresses(preferredServer = null) {
+  const server =
+    preferredServer && sessions[preferredServer]?.accessToken
+      ? preferredServer
+      : sessions.im.accessToken
+        ? 'im'
+        : sessions.food.accessToken
+          ? 'food'
+          : null;
+  if (!server) {
+    liveAddresses = [];
+    liveAddressMeta = { source: 'simulated', liveCount: 0, server: null };
+    return getEffectiveAddresses();
+  }
+  try {
+    await ensureLiveSession(server);
+    const res = await liveJsonRpcCall(server, 'tools/call', {
+      name: 'get_addresses',
+      arguments: { page: 1, pageSize: 10 },
+    });
+    if (res?.isError !== true && res?.structuredContent?.success !== false) {
+      return updateLiveAddressesFromResult(server, res);
+    }
+  } catch {
+    // Keep existing effective addresses on transient error.
+  }
+  return getEffectiveAddresses();
+}
+
+export async function listMcpTools(server) {
+  assertServer(server);
+  if (!sessions[server]?.accessToken) {
+    throw httpError(`${server} MCP is not connected.`, 400);
+  }
+  await ensureLiveSession(server);
+  return liveJsonRpcCall(server, 'tools/list', {});
+}
+
 export function extractAddresses(result) {
   for (const candidate of extractCandidateObjects(result)) {
     const list = Array.isArray(candidate)
@@ -540,51 +731,72 @@ async function sendInitializedNotification(server) {
   if (sid) sess.mcpSessionId = sid;
 }
 
-async function liveJsonRpcCall(server, method, params, { allowRetry = true } = {}) {
+async function liveJsonRpcCall(
+  server,
+  method,
+  params,
+  { allowRetry = true, skipQueue = false } = {},
+) {
   assertServer(server);
-  const sess = sessions[server];
-  const endpoint = MCP_ENDPOINTS[server];
-  const requestId = crypto.randomUUID();
-  const payload = { jsonrpc: '2.0', id: requestId, method, params };
-  const hadSession = Boolean(sess.mcpSessionId);
+  const execute = async () => {
+    const sess = sessions[server];
+    const endpoint = MCP_ENDPOINTS[server];
+    const requestId = crypto.randomUUID();
+    const payload = { jsonrpc: '2.0', id: requestId, method, params };
+    const hadSession = Boolean(sess.mcpSessionId);
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: buildLiveHeaders(server),
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    body: JSON.stringify(payload),
-  });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: buildLiveHeaders(server),
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        body: JSON.stringify(payload),
+      });
 
-  if (res.status === 401) {
-    clearAuthSession(server);
-    throw new Error(`MCP ${server} HTTP 401: Unauthorized (session cleared).`);
-  }
+      if (res.status === 429 && attempt < 2) {
+        const retryHeader = Number(res.headers.get('retry-after'));
+        const delayMs =
+          Number.isFinite(retryHeader) && retryHeader > 0
+            ? Math.min(5000, Math.max(1000, retryHeader * 1000))
+            : 1500 * (attempt + 1);
+        await sleep(delayMs);
+        lastLiveCallAt = Date.now();
+        continue;
+      }
 
-  if (res.status === 404 && method !== 'initialize' && hadSession && allowRetry) {
-    sess.mcpSessionId = null;
-    sess.initialized = false;
-    await ensureLiveSession(server);
-    return liveJsonRpcCall(server, method, params, { allowRetry: false });
-  }
+      if (res.status === 401) {
+        clearAuthSession(server);
+        throw new Error(`MCP ${server} HTTP 401: Unauthorized (session cleared).`);
+      }
 
-  if (!res.ok) {
-    throw new Error(`MCP ${server} HTTP ${res.status}: ${sanitizeText(await res.text())}`);
-  }
+      if (res.status === 404 && method !== 'initialize' && hadSession && allowRetry) {
+        sess.mcpSessionId = null;
+        sess.initialized = false;
+        await ensureLiveSession(server, { skipQueue: true });
+        return liveJsonRpcCall(server, method, params, { allowRetry: false, skipQueue: true });
+      }
 
-  const sid = res.headers.get('mcp-session-id');
-  if (sid) sess.mcpSessionId = sid;
+      if (!res.ok) {
+        throw new Error(`MCP ${server} HTTP ${res.status}: ${sanitizeText(await res.text())}`);
+      }
 
-  const parsed = await parseStreamableResponse(res, requestId);
-  if (parsed === null) {
-    throw new Error(`MCP ${server} response did not contain a matching JSON-RPC message.`);
-  }
-  if (parsed?.error) {
-    throw new Error(sanitizeText(parsed.error.message || JSON.stringify(parsed.error)));
-  }
-  return parsed?.result ?? parsed;
+      const sid = res.headers.get('mcp-session-id');
+      if (sid) sess.mcpSessionId = sid;
+
+      const parsed = await parseStreamableResponse(res, requestId);
+      if (parsed === null) {
+        throw new Error(`MCP ${server} response did not contain a matching JSON-RPC message.`);
+      }
+      if (parsed?.error) {
+        throw new Error(sanitizeText(parsed.error.message || JSON.stringify(parsed.error)));
+      }
+      return parsed?.result ?? parsed;
+    }
+  };
+  return skipQueue ? execute() : enqueueLiveRequest(execute);
 }
 
-async function ensureLiveSession(server) {
+async function ensureLiveSession(server, { skipQueue = false } = {}) {
   assertServer(server);
   if (sessions[server].initialized) return;
   await liveJsonRpcCall(
@@ -595,7 +807,7 @@ async function ensureLiveSession(server) {
       capabilities: {},
       clientInfo: { name: 'swiggy-campus-concierge', version: '1.0.0' },
     },
-    { allowRetry: false },
+    { allowRetry: false, skipQueue },
   );
   sessions[server].initialized = true;
   await sendInitializedNotification(server);
@@ -639,8 +851,13 @@ function simulateTool(server, tool, args = {}) {
       case 'update_food_cart':
         return {
           status: 'STAGED',
+          restaurantId: args.restaurantId || args.restaurants?.[0]?.restaurantId,
           restaurantSplitCount: args.restaurants?.length || 1,
-          totalBoxes: args.totalBoxes,
+          totalBoxes:
+            args.totalBoxes ||
+            (Array.isArray(args.cartItems)
+              ? args.cartItems.reduce((s, i) => s + Number(i.quantity || 0), 0)
+              : undefined),
           billTotal: args.billTotal,
           scheduledSlot: args.scheduledSlot,
         };

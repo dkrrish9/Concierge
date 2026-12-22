@@ -294,6 +294,8 @@ export default function App() {
   const [health, setHealth] = useState(null);
   const [presets, setPresets] = useState([DEFAULT_FORM]);
   const [addresses, setAddresses] = useState([]);
+  const [addressSource, setAddressSource] = useState('simulated');
+  const [stagingKitchen, setStagingKitchen] = useState(null);
   const [form, setForm] = useState(DEFAULT_FORM);
   const [budgetError, setBudgetError] = useState('');
   const [data, setData] = useState(null);
@@ -417,6 +419,8 @@ export default function App() {
       setApprovals(json.approvals || { food: null, im: null });
       setConfirmed({ im: false, food: false });
       setOverBudgetConfirmed({ im: false, food: false });
+      if (json.addresses) setAddresses(json.addresses);
+      if (json.addressSource) setAddressSource(json.addressSource);
       if (json.plan?.input) {
         setForm((prev) => ({ ...json.plan.input, prompt: prev.prompt }));
       }
@@ -456,10 +460,20 @@ export default function App() {
       if (signal?.aborted) return;
 
       setHealth(h);
-      setAddresses(p.addresses || h.addresses || []);
+      const addrList = p.addresses || h.addresses || [];
+      const addrSrc = p.addressSource || h.addressSource || 'simulated';
+      setAddresses(addrList);
+      setAddressSource(addrSrc);
       const validPresets = (Array.isArray(p.presets) ? p.presets : [p.preset]).filter(Boolean);
       setPresets(validPresets.length ? validPresets : [DEFAULT_FORM]);
-      const initial = p.preset || validPresets[0] || DEFAULT_FORM;
+      const initial = { ...(p.preset || validPresets[0] || DEFAULT_FORM) };
+      if (
+        addrSrc === 'live' &&
+        addrList.length > 0 &&
+        !addrList.some((a) => a.addressId === initial.campusDropPoint)
+      ) {
+        initial.campusDropPoint = addrList[0].addressId;
+      }
       setForm(initial);
       setBudgetError('');
       await generatePlan(initial, false, {
@@ -509,7 +523,7 @@ export default function App() {
     };
   }, []);
 
-  async function handleApprove(server) {
+  async function handleApprove(server, restaurantIndex = null) {
     if (loading || approveInFlightRef.current.has(server)) return;
     approveInFlightRef.current.add(server);
     const epoch = planEpochRef.current;
@@ -529,6 +543,7 @@ export default function App() {
           body: JSON.stringify({
             humanConfirmed: true,
             ...(needsOverBudget ? { overBudgetConfirmed: true } : {}),
+            ...(restaurantIndex !== null ? { restaurantIndex } : {}),
           }),
         },
         25000,
@@ -544,13 +559,20 @@ export default function App() {
       const otherServer = server === 'im' ? 'food' : 'im';
       const otherApproved = Boolean(approvalsRef.current[otherServer]?.approved);
 
-      setApprovals((prev) => ({ ...prev, [server]: approval }));
+      if (json.approvals && restaurantIndex !== null) {
+        setApprovals(json.approvals);
+        setConfirmed((c) => ({ ...c, food: false }));
+      } else {
+        setApprovals((prev) => ({ ...prev, [server]: approval }));
+      }
       setTrace((prev) => [...prev, ...(json.trace || [])]);
       setData((prev) => {
         if (!prev || !json.invoicePack) return prev;
-        if (!prev.invoicePack) return { ...prev, invoicePack: json.invoicePack };
+        const nextFood = json.foodCart ? { foodCart: json.foodCart } : {};
+        if (!prev.invoicePack) return { ...prev, ...nextFood, invoicePack: json.invoicePack };
         return {
           ...prev,
+          ...nextFood,
           invoicePack:
             server === 'food'
               ? { ...prev.invoicePack, foodInvoices: json.invoicePack.foodInvoices }
@@ -591,6 +613,33 @@ export default function App() {
     }
   }
 
+  async function handleStageFoodKitchen(index) {
+    setStagingKitchen(index);
+    setError('');
+    try {
+      const json = await fetchJson(
+        `/api/cart/food/stage/${index}`,
+        { method: 'POST' },
+        20000,
+      );
+      setTrace((prev) => [...prev, ...(json.trace || [])]);
+      if (json.foodCart) {
+        setData((prev) => (prev ? { ...prev, foodCart: json.foodCart } : prev));
+      }
+      if (json.toolError) {
+        setError(`Kitchen ${index + 1} staging error: ${json.toolError}`);
+      } else {
+        setNoticeTone('success');
+        setNotice(`Staged Kitchen ${index + 1} in your live Swiggy Food cart.`);
+        setConfirmed((c) => ({ ...c, food: false }));
+      }
+    } catch (err) {
+      setError(`Kitchen ${index + 1} staging failed: ${err.message}`);
+    } finally {
+      setStagingKitchen(null);
+    }
+  }
+
   async function handleDisconnect(server) {
     if (!VALID_SERVERS.has(server) || disconnecting[server]) return;
     setDisconnecting((prev) => ({ ...prev, [server]: true }));
@@ -598,6 +647,8 @@ export default function App() {
     try {
       const json = await fetchJson(`/api/oauth/${server}/disconnect`, { method: 'POST' }, 15000);
       if (json.mcp) setHealth((h) => (h ? { ...h, mcp: json.mcp } : h));
+      if (json.addresses) setAddresses(json.addresses);
+      if (json.addressSource) setAddressSource(json.addressSource);
       setNoticeTone('success');
       setNotice(`Disconnected ${SERVER_LABELS[server]} MCP session; reverted to simulated mode.`);
     } catch (err) {
@@ -657,6 +708,30 @@ export default function App() {
       },
     [data?.serverModes, health?.mcp?.food?.mode, health?.mcp?.im?.mode],
   );
+  const imTraceErr = [...trace]
+    .reverse()
+    .find(
+      (t) =>
+        t.server === 'im' &&
+        t.tool === 'update_cart' &&
+        serverModes.im === 'live' &&
+        t.mode === 'simulated-fallback',
+    );
+  const foodTraceErr = [...trace]
+    .reverse()
+    .find(
+      (t) =>
+        t.server === 'food' &&
+        t.tool === 'update_food_cart' &&
+        serverModes.food === 'live' &&
+        t.mode === 'simulated-fallback',
+    );
+  const imStageError = imCart?.stageError || imTraceErr?.response?.fallbackError || null;
+  const foodStageError =
+    foodCart?.stageError ||
+    foodCart?.restaurants?.[0]?.stageError ||
+    foodTraceErr?.response?.fallbackError ||
+    null;
 
   const geminiChecking = !health && !data;
   const isGeminiLive = data?.aiMode
@@ -1123,9 +1198,24 @@ export default function App() {
                     <div className="col-span-full flex flex-col gap-1.25">
                       <label
                         htmlFor="brief-drop-point"
-                        className="inline-flex items-center gap-1.25 text-[0.75rem] font-bold text-ink-muted"
+                        className="flex items-center justify-between gap-2 text-[0.75rem] font-bold text-ink-muted"
                       >
-                        <MapPin size={13} aria-hidden="true" /> Campus Drop Point
+                        <span className="inline-flex items-center gap-1.25">
+                          <MapPin size={13} aria-hidden="true" /> Campus Drop Point
+                        </span>
+                        {addressSource === 'live' ? (
+                          <span className="rounded-full bg-veg-bg px-2 py-0.5 text-[0.68rem] font-bold text-veg">
+                            Live Swiggy Addresses
+                          </span>
+                        ) : addressSource === 'live-empty' ? (
+                          <span className="rounded-full bg-warn-bg px-2 py-0.5 text-[0.68rem] font-semibold text-warn-ink">
+                            0 saved Swiggy addresses · using campus lat/lng
+                          </span>
+                        ) : (
+                          <span className="text-[0.68rem] font-medium text-ink-subtle">
+                            Simulated
+                          </span>
+                        )}
                       </label>
                       <select
                         id="brief-drop-point"
@@ -1530,11 +1620,35 @@ export default function App() {
                         {imCart.items.length} SKUs (ceil-scaled to {plan.headcount} people)
                       </div>
 
+                      {imStageError && (
+                        <div className="flex items-start justify-between gap-2 rounded-[9px] border border-nonveg-border bg-nonveg-bg px-3 py-2 text-[0.76rem] font-semibold text-nonveg">
+                          <span className="flex items-start gap-1.5">
+                            <AlertTriangle size={14} aria-hidden="true" className="mt-0.5 shrink-0" />
+                            <span>Live Instamart cart staging failed: {imStageError}</span>
+                          </span>
+                          <button
+                            type="button"
+                            className="shrink-0 cursor-pointer underline underline-offset-2"
+                            onClick={() => setTraceOpen(true)}
+                          >
+                            View Trace
+                          </button>
+                        </div>
+                      )}
+
                       <div className="flex flex-col gap-2">
+                        {imCart.dataSource === 'live' && imCart.stageStatus === 'staged' && !imStageError && (
+                          <div className="rounded-[9px] border border-veg-border bg-veg-bg px-3 py-1.5 text-[0.74rem] font-semibold text-veg-ink">
+                            Live Swiggy Instamart cart synced
+                            {imCart.liveSwiggyCart?.stagedTotal > 0
+                              ? ` · Swiggy To Pay: ${inr(imCart.liveSwiggyCart.stagedTotal)}`
+                              : '.'}
+                          </div>
+                        )}
                         {imCart.items.map((item) => (
                           <div
                             className="flex items-start justify-between gap-3 rounded-[9px] border border-blush-200 bg-blush-50 px-2.75 py-2.25 text-[0.82rem]"
-                            key={item.skuId}
+                            key={item.skuId || item.spinId}
                           >
                             <div className="min-w-0">
                               <div className="font-semibold text-ink">{item.name}</div>
@@ -1546,6 +1660,14 @@ export default function App() {
                                   · {item.spinId}
                                 </span>
                               </div>
+                              {item.plannedQuantity && item.plannedQuantity > item.quantity && (
+                                <div className="mt-0.5 text-[0.71rem] font-semibold text-warn-ink">
+                                  Planned {item.plannedQuantity} → Staged {item.quantity} in Swiggy
+                                  {item.reducedReason
+                                    ? ` (${item.reducedReason})`
+                                    : ' (dark-store stock/order limit)'}
+                                </div>
+                              )}
                             </div>
                             <div className="shrink-0 whitespace-nowrap font-mono font-bold text-burgundy-950">
                               {inr(item.lineSubtotal)}
@@ -1560,15 +1682,23 @@ export default function App() {
                           <span className="shrink-0 font-mono">{inr(imCart.bill.subtotal)}</span>
                         </div>
                         <div className="flex justify-between gap-3 text-ink-muted">
-                          <span>GST (12%–18% SKU-level)</span>
-                          <span className="shrink-0 font-mono">{inr(imCart.bill.gst)}</span>
-                        </div>
-                        <div className="flex justify-between gap-3 pl-2 text-[0.73rem] text-ink-subtle">
-                          <span>CGST / SGST split (50% / 50%)</span>
+                          <span>
+                            {imCart.bill.gstIncludedInMrp
+                              ? 'Taxes (incl. in MRP)'
+                              : 'GST (12%–18% SKU-level)'}
+                          </span>
                           <span className="shrink-0 font-mono">
-                            {inr2(imCart.bill.cgst)} + {inr2(imCart.bill.sgst)}
+                            {imCart.bill.gstIncludedInMrp ? 'Incl.' : inr(imCart.bill.gst)}
                           </span>
                         </div>
+                        {!imCart.bill.gstIncludedInMrp && (
+                          <div className="flex justify-between gap-3 pl-2 text-[0.73rem] text-ink-subtle">
+                            <span>CGST / SGST split (50% / 50%)</span>
+                            <span className="shrink-0 font-mono">
+                              {inr2(imCart.bill.cgst)} + {inr2(imCart.bill.sgst)}
+                            </span>
+                          </div>
+                        )}
                         <div className="flex justify-between gap-3 text-ink-muted">
                           <span>Cold-Chain / Handling Fee</span>
                           <span className="shrink-0 font-mono">{inr(imCart.bill.handlingFee)}</span>
@@ -1646,20 +1776,68 @@ export default function App() {
                         {foodCart.totalBoxes === 1 ? 'box' : 'boxes'}
                       </div>
 
-                      {foodCart.restaurants.map((rest) => (
+                      {foodStageError && (
+                        <div className="flex items-start justify-between gap-2 rounded-[9px] border border-nonveg-border bg-nonveg-bg px-3 py-2 text-[0.76rem] font-semibold text-nonveg">
+                          <span className="flex items-start gap-1.5">
+                            <AlertTriangle size={14} aria-hidden="true" className="mt-0.5 shrink-0" />
+                            <span>Live Food cart staging failed: {foodStageError}</span>
+                          </span>
+                          <button
+                            type="button"
+                            className="shrink-0 cursor-pointer underline underline-offset-2"
+                            onClick={() => setTraceOpen(true)}
+                          >
+                            View Trace
+                          </button>
+                        </div>
+                      )}
+
+                      {foodCart.restaurants.map((rest, idx) => {
+                        const kApproved = approvals?.foodKitchens?.[idx]?.approved;
+                        const isSeq = Boolean(
+                          foodCart.sequentialStaging && foodCart.restaurants.length > 1,
+                        );
+                        const k1Done = Boolean(approvals?.foodKitchens?.[0]?.approved);
+                        return (
                         <div
                           className="flex flex-col gap-2 rounded-[11px] border border-rose-border bg-white p-3"
                           key={rest.restaurantId}
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="min-w-0">
-                              <div className="flex items-center gap-1.5 text-[0.87rem] font-bold text-burgundy-950">
+                              <div className="flex flex-wrap items-center gap-1.5 text-[0.87rem] font-bold text-burgundy-950">
                                 <Store
                                   size={14}
                                   aria-hidden="true"
                                   className="shrink-0 text-burgundy-800"
                                 />
                                 {rest.name}
+                                {isSeq && (
+                                  <span
+                                    className={`rounded-full px-2 py-0.5 text-[0.67rem] font-bold ${
+                                      kApproved
+                                        ? 'bg-veg-bg text-veg'
+                                        : rest.stageStatus === 'staged'
+                                          ? 'bg-blush-200 text-burgundy-900'
+                                          : rest.stageStatus === 'error'
+                                            ? 'bg-nonveg-bg text-nonveg'
+                                            : 'bg-warn-bg text-warn-ink'
+                                    }`}
+                                  >
+                                    {kApproved
+                                      ? 'Ordered ✓'
+                                      : rest.stageStatus === 'staged'
+                                        ? `Staged (${idx + 1} of ${foodCart.restaurants.length})`
+                                        : rest.stageStatus === 'error'
+                                          ? 'Staging Failed'
+                                          : `Queued (${idx + 1} of ${foodCart.restaurants.length})`}
+                                  </span>
+                                )}
+                                {rest.liveSwiggyCart?.stagedTotal > 0 && (
+                                  <span className="rounded-full bg-veg-bg px-2 py-0.5 font-mono text-[0.67rem] font-semibold text-veg">
+                                    Swiggy cart: {inr(rest.liveSwiggyCart.stagedTotal)}
+                                  </span>
+                                )}
                               </div>
                               <div className="text-[0.73rem] text-ink-muted">
                                 {rest.cuisine} · {rest.distanceKm} km · ★ {rest.rating} ·{' '}
@@ -1732,8 +1910,28 @@ export default function App() {
                               </div>
                             ))}
                           </div>
+
+                          {isSeq && idx === 1 && !kApproved && rest.stageStatus !== 'staged' && (
+                            <div className="mt-1 flex flex-col gap-1.5 rounded-[9px] border border-dashed border-rose-strong bg-blush-50 px-3 py-2">
+                              <div className="text-[0.72rem] text-ink-muted">
+                                Swiggy Food holds 1 restaurant per cart — place Kitchen 1 first, then
+                                stage Kitchen 2 so Kitchen 1 isn’t overwritten.
+                              </div>
+                              <button
+                                type="button"
+                                disabled={!k1Done || stagingKitchen === 1}
+                                onClick={() => handleStageFoodKitchen(1)}
+                                className="inline-flex cursor-pointer items-center justify-center rounded-lg border border-burgundy-900 bg-white px-3 py-1.5 text-[0.76rem] font-bold text-burgundy-900 transition hover:bg-blush-100 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                {stagingKitchen === 1
+                                  ? 'Staging Kitchen 2...'
+                                  : 'Stage Kitchen 2 in Swiggy Food Cart'}
+                              </button>
+                            </div>
+                          )}
                         </div>
-                      ))}
+                        );
+                      })}
 
                       <div className="mt-auto flex flex-col gap-1.25 rounded-[11px] border border-rose-border bg-blush-100 px-3.5 py-3 text-[0.8rem]">
                         <div className="flex justify-between gap-3 text-ink-muted">
@@ -1756,6 +1954,14 @@ export default function App() {
                               : inr(foodCart.bill.deliveryFee)}
                           </span>
                         </div>
+                        {foodCart.bill.couponDiscount > 0 && (
+                          <div className="flex justify-between gap-3 font-semibold text-veg">
+                            <span>Coupon ({foodCart.bill.couponCode || 'APPLIED'})</span>
+                            <span className="shrink-0 font-mono">
+                              -{inr(foodCart.bill.couponDiscount)}
+                            </span>
+                          </div>
+                        )}
                         <div className="mt-1 flex justify-between gap-3 border-t border-dashed border-rose-strong pt-1.75 text-[0.96rem] font-bold text-burgundy-950">
                           <span>Food MCP Checkout Total</span>
                           <span className="shrink-0 font-mono">{inr(foodCart.bill.total)}</span>
@@ -1763,37 +1969,82 @@ export default function App() {
                       </div>
                     </div>
 
-                    <ApprovePanel
-                      serverMode={serverModes.food}
-                      approval={approvals.food}
-                      confirmed={confirmed.food}
-                      onConfirm={(v) => setConfirmed((c) => ({ ...c, food: v }))}
-                      overBudget={!plan.withinBudget}
-                      overBudgetConfirmed={overBudgetConfirmed.food}
-                      onOverBudgetConfirm={(v) =>
-                        setOverBudgetConfirmed((prev) => ({ ...prev, food: v }))
-                      }
-                      approving={approving.food}
-                      loading={loading}
-                      approveError={approveError.food}
-                      onApprove={() => handleApprove('food')}
-                      onModifyPlan={handleModifyPlan}
-                      orderLabel={
-                        approvals.food?.orderIds?.length
-                          ? approvals.food.orderIds.join(', ')
-                          : 'IDs pending from live MCP'
-                      }
-                      checkboxText={
-                        <>
-                          I verified partner availability, {foodCart.vegBoxes}V/
-                          {foodCart.nonVegBoxes}NV split, and the {foodCart.slot.label} slot.
-                          Approve this <strong>separate</strong> Food MCP order.
-                        </>
-                      }
-                      busyLabel="Calling Food place_food_order..."
-                      ctaLabel={`Approve & Place Food Order · ${inr(foodCart.bill.total)}`}
-                      buttonClass="bg-linear-to-br from-burgundy-900 to-burgundy-700"
-                    />
+                    {foodCart.sequentialStaging && foodCart.restaurants.length > 1 ? (
+                      (() => {
+                        const activeIdx = foodCart.restaurants.findIndex(
+                          (r, idx) =>
+                            r.stageStatus === 'staged' && !approvals?.foodKitchens?.[idx]?.approved,
+                        );
+                        const idx = activeIdx >= 0 ? activeIdx : 0;
+                        const activeKitchen = foodCart.restaurants[idx];
+                        const kApproval = approvals?.foodKitchens?.[idx];
+                        return (
+                          <ApprovePanel
+                            serverMode={serverModes.food}
+                            approval={approvals.food || kApproval}
+                            confirmed={confirmed.food}
+                            onConfirm={(v) => setConfirmed((c) => ({ ...c, food: v }))}
+                            overBudget={!plan.withinBudget}
+                            overBudgetConfirmed={overBudgetConfirmed.food}
+                            onOverBudgetConfirm={(v) =>
+                              setOverBudgetConfirmed((prev) => ({ ...prev, food: v }))
+                            }
+                            approving={approving.food}
+                            loading={loading}
+                            approveError={approveError.food}
+                            onApprove={() => handleApprove('food', idx)}
+                            onModifyPlan={handleModifyPlan}
+                            orderLabel={
+                              (approvals.food?.orderIds || kApproval?.orderIds)?.join(', ') ||
+                              'IDs pending from live MCP'
+                            }
+                            checkboxText={
+                              <>
+                                I verified {activeKitchen.name} ({activeKitchen.vegQty}V/
+                                {activeKitchen.nonVegQty}NV) and the {foodCart.slot.label} slot.
+                                Approve Kitchen {idx + 1} of {foodCart.restaurants.length} on Swiggy
+                                Food MCP.
+                              </>
+                            }
+                            busyLabel={`Calling Food place_food_order (Kitchen ${idx + 1})...`}
+                            ctaLabel={`Approve & Place Kitchen ${idx + 1} · ${inr(activeKitchen.bill.total)}`}
+                            buttonClass="bg-linear-to-br from-burgundy-900 to-burgundy-700"
+                          />
+                        );
+                      })()
+                    ) : (
+                      <ApprovePanel
+                        serverMode={serverModes.food}
+                        approval={approvals.food}
+                        confirmed={confirmed.food}
+                        onConfirm={(v) => setConfirmed((c) => ({ ...c, food: v }))}
+                        overBudget={!plan.withinBudget}
+                        overBudgetConfirmed={overBudgetConfirmed.food}
+                        onOverBudgetConfirm={(v) =>
+                          setOverBudgetConfirmed((prev) => ({ ...prev, food: v }))
+                        }
+                        approving={approving.food}
+                        loading={loading}
+                        approveError={approveError.food}
+                        onApprove={() => handleApprove('food')}
+                        onModifyPlan={handleModifyPlan}
+                        orderLabel={
+                          approvals.food?.orderIds?.length
+                            ? approvals.food.orderIds.join(', ')
+                            : 'IDs pending from live MCP'
+                        }
+                        checkboxText={
+                          <>
+                            I verified partner availability, {foodCart.vegBoxes}V/
+                            {foodCart.nonVegBoxes}NV split, and the {foodCart.slot.label} slot.
+                            Approve this <strong>separate</strong> Food MCP order.
+                          </>
+                        }
+                        busyLabel="Calling Food place_food_order..."
+                        ctaLabel={`Approve & Place Food Order · ${inr(foodCart.bill.total)}`}
+                        buttonClass="bg-linear-to-br from-burgundy-900 to-burgundy-700"
+                      />
+                    )}
                   </div>
                 </section>
 

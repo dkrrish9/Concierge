@@ -1,6 +1,286 @@
 import crypto from 'node:crypto';
-import { computePlan, parsePromptFallback, validateEventInput } from './planner.js';
-import { callMcpTool, extractAddresses, getMcpStatus } from './mcp.js';
+import { buildInvoicePack, computePlan, parsePromptFallback, validateEventInput } from './planner.js';
+import {
+  callMcpTool,
+  extractAddresses,
+  extractMcpPayload,
+  getCachedLiveSearch,
+  getEffectiveAddresses,
+  getMcpStatus,
+  hasLiveAddressesLoaded,
+  isServerLive,
+  setCachedLiveSearch,
+  updateLiveAddressesFromResult,
+} from './mcp.js';
+
+export function buildLocationArgs(address, { forImUpdateCart = false } = {}) {
+  if (address?.source === 'live' && address?.addressId) {
+    return forImUpdateCart
+      ? { selectedAddressId: address.addressId }
+      : { addressId: address.addressId };
+  }
+  return {
+    latitude: Number(address?.lat) || 12.9345,
+    longitude: Number(address?.lng) || 77.6101,
+  };
+}
+
+function parsePriceRupees(v) {
+  if (v === null || v === undefined) return 0;
+  if (typeof v === 'object') {
+    return (
+      parsePriceRupees(
+        v.offerPrice ??
+          v.offer_price ??
+          v.discountedFinalPrice ??
+          v.discountedPrice ??
+          v.value ??
+          v.price ??
+          v.mrp ??
+          v.defaultPrice,
+      ) || 0
+    );
+  }
+  const s = String(v).trim();
+  if (/^free$/i.test(s)) return 0;
+  const num = typeof v === 'number' ? v : Number(s.replace(/[^0-9.]/g, ''));
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.round(num);
+}
+
+function inferPackSize(name = '', unitStr = '') {
+  const hay = `${name} ${unitStr}`;
+  const m = hay.match(
+    /(?:pack|case|box|crate|set)\s+of\s+(\d{1,3})|(?:\b|\s)[x×]\s*(\d{1,3})\b|(\d{1,3})\s*(?:pcs|pieces|units|cups|plates|spoons|bottles|packs)\b/i,
+  );
+  const val = Number(m?.[1] || m?.[2] || m?.[3] || 1);
+  return Number.isFinite(val) && val >= 1 && val <= 100 ? val : 1;
+}
+
+function walkObjects(node, visitor, seen = new Set()) {
+  if (!node || typeof node !== 'object' || seen.has(node)) return;
+  seen.add(node);
+  if (Array.isArray(node)) {
+    for (const item of node) walkObjects(item, visitor, seen);
+    return;
+  }
+  visitor(node);
+  for (const val of Object.values(node)) {
+    if (val && typeof val === 'object') walkObjects(val, visitor, seen);
+  }
+}
+
+function parseLiveImProducts(rawResult, category, fallbackGst, fallbackHsn) {
+  const payload = extractMcpPayload(rawResult);
+  const candidates = [];
+  walkObjects(payload, (obj) => {
+    const spinId = obj.spinId || obj.spin_id;
+    if (!spinId) return;
+    const inStock =
+      obj.variantInStock !== false &&
+      obj.isInStockAndAvailable !== false &&
+      obj.inStock !== false &&
+      obj.available !== false &&
+      obj.isAvailable !== false;
+    if (!inStock) return;
+    const name = obj.displayName || obj.productName || obj.name || obj.title;
+    if (!name || typeof name !== 'string') return;
+    const price = parsePriceRupees(
+      obj.price ?? obj.offerPrice ?? obj.offer_price ?? obj.mrp ?? obj.variations?.[0],
+    );
+    if (price <= 0) return;
+    const skuId = obj.skuId || obj.sku_id || obj.variationId || obj.variation_id || undefined;
+    const unitLabel =
+      obj.quantityDescription || obj.itemVariant || obj.quantity || obj.unit || obj.packLabel || 'pack';
+    const packSize = inferPackSize(name, String(unitLabel));
+    const maxQty = Number(obj.maxQuantity ?? obj.maxAllowedQuantity ?? obj.maxQty ?? 10);
+    candidates.push({
+      spinId: String(spinId),
+      ...(skuId ? { skuId: String(skuId) } : {}),
+      name,
+      category,
+      packSize,
+      unitLabel: typeof unitLabel === 'string' && unitLabel.length <= 28 ? unitLabel : 'pack',
+      price,
+      gstRate: fallbackGst,
+      hsn: fallbackHsn,
+      stock: Number(obj.stock ?? 50),
+      maxQty: Number.isFinite(maxQty) && maxQty > 0 ? maxQty : 10,
+      maxQuantityMessage: obj.maxQuantityMessage || '',
+    });
+  });
+  return candidates.find((c) => c.maxQty > 1) || candidates[0] || null;
+}
+
+function parseLiveFoodRestaurants(rawResult) {
+  const payload = extractMcpPayload(rawResult);
+  const list = [];
+  const seen = new Set();
+  walkObjects(payload, (obj) => {
+    const id =
+      obj.restaurantId ||
+      obj.restaurant_id ||
+      (obj.cuisines || obj.availabilityStatus ? obj.id : null);
+    if (!id || !obj.name || typeof obj.name !== 'string') return;
+    const status = String(obj.availabilityStatus || obj.availability || 'OPEN').toUpperCase();
+    if (status === 'CLOSED' || status === 'UNAVAILABLE') return;
+    const key = String(id);
+    if (seen.has(key)) return;
+    seen.add(key);
+    list.push({
+      restaurantId: key,
+      name: obj.name,
+      cuisine: Array.isArray(obj.cuisines)
+        ? obj.cuisines.slice(0, 3).join(', ')
+        : obj.cuisine || 'Multi-Cuisine',
+      distanceKm: Number(obj.distanceKm ?? obj.sla?.lastMileTravel ?? 1.5) || 1.5,
+      rating: Number(obj.rating ?? obj.avgRating ?? 4.3) || 4.3,
+      availabilityStatus: 'OPEN',
+    });
+  });
+  return list;
+}
+
+function parseLiveMenuItems(rawResult) {
+  const payload = extractMcpPayload(rawResult);
+  const items = [];
+  const seen = new Set();
+  walkObjects(payload, (obj) => {
+    const id =
+      obj.menuItemId ||
+      obj.menu_item_id ||
+      (obj.isVeg !== undefined || obj.vegClassifier || obj.price !== undefined || obj.defaultPrice !== undefined
+        ? obj.id
+        : null);
+    if (!id || !obj.name || typeof obj.name !== 'string') return;
+    if (obj.inStock === false || obj.available === false) return;
+    const price = parsePriceRupees(obj.price ?? obj.defaultPrice ?? obj.finalPrice);
+    if (price <= 0) return;
+    const key = String(id);
+    if (seen.has(key)) return;
+    seen.add(key);
+    const hasCustomizations = Boolean(
+      (Array.isArray(obj.variantsV2?.variantGroups) && obj.variantsV2.variantGroups.length) ||
+        (Array.isArray(obj.variantsV2) && obj.variantsV2.length) ||
+        (Array.isArray(obj.variations) && obj.variations.length),
+    );
+    const isVeg =
+      obj.isVeg !== undefined
+        ? Boolean(obj.isVeg)
+        : String(obj.vegClassifier || obj.itemAttribute?.vegClassifier || 'VEG').toUpperCase() ===
+          'VEG';
+    items.push({
+      menuItemId: key,
+      name: obj.name,
+      description: obj.description || '',
+      price,
+      isVeg,
+      hasCustomizations,
+      allergens: [],
+    });
+  });
+  items.sort((a, b) => Number(a.hasCustomizations) - Number(b.hasCustomizations));
+  const vegBox = items.find((i) => i.isVeg) || items[0] || null;
+  const nonVegBox =
+    items.find((i) => !i.isVeg) ||
+    (vegBox ? items.find((i) => i.isVeg && i.menuItemId !== vegBox.menuItemId) : null) ||
+    vegBox;
+  return { vegBox, nonVegBox };
+}
+
+function parseLiveImCartResponse(rawResult) {
+  const payload = extractMcpPayload(rawResult);
+  if (!payload || typeof payload !== 'object') return null;
+
+  const stagedTotal = parsePriceRupees(
+    payload?.billBreakdown?.toPay?.value ?? payload?.cartTotalAmount ?? payload?.toPay,
+  );
+  const lineItems = Array.isArray(payload?.billBreakdown?.lineItems)
+    ? payload.billBreakdown.lineItems
+    : [];
+  let itemTotal = 0;
+  let handlingFee = 0;
+  let deliveryFee = 0;
+  for (const li of lineItems) {
+    const label = String(li?.label || '');
+    if (/item\s*total/i.test(label)) itemTotal = parsePriceRupees(li.value);
+    else if (/handling/i.test(label)) handlingFee = parsePriceRupees(li.value);
+    else if (/delivery\s*partner\s*fee|delivery\s*fee/i.test(label)) {
+      deliveryFee = /free/i.test(String(li.value || '')) ? 0 : parsePriceRupees(li.value);
+    }
+  }
+
+  const reducedBySpin = {};
+  for (const r of payload?.reducedQuantityItems || []) {
+    if (r?.spinId) {
+      reducedBySpin[String(r.spinId)] = {
+        requestedQuantity: r.requestedQuantity,
+        cappedQuantity: r.cappedQuantity,
+        reason: r.reason || null,
+      };
+    }
+  }
+
+  const itemsBySpin = {};
+  const rawItems = Array.isArray(payload?.items) ? payload.items : [];
+  for (const it of rawItems) {
+    const spinId = it?.spinId || it?.spin_id;
+    if (!spinId) continue;
+    const qty = Number(it.quantity ?? it.qty ?? 1);
+    const unitPrice = parsePriceRupees(
+      it.discountedFinalPrice ?? it.offerPrice ?? it.price ?? it.mrp,
+    );
+    itemsBySpin[String(spinId)] = {
+      spinId: String(spinId),
+      skuId: it.skuId ? String(it.skuId) : undefined,
+      itemName: it.itemName || it.name || '',
+      itemVariant: it.itemVariant || '',
+      quantity: qty,
+      unitPrice,
+      lineTotal: unitPrice * qty,
+      maxQuantity: it.maxQuantity,
+      reducedReason: reducedBySpin[String(spinId)]?.reason || it.maxQuantityMessage || null,
+    };
+  }
+
+  if (!rawItems.length && !stagedTotal) return null;
+  return {
+    stagedTotal: stagedTotal || itemTotal + handlingFee + deliveryFee,
+    itemTotal: itemTotal || Object.values(itemsBySpin).reduce((s, x) => s + x.lineTotal, 0),
+    handlingFee,
+    deliveryFee,
+    itemsBySpin,
+    itemCount: rawItems.length,
+    cartId: payload?.cartId || null,
+  };
+}
+
+export function parseLiveFoodCartResponse(rawResult) {
+  const payload = extractMcpPayload(rawResult);
+  const fd = payload?.data && typeof payload.data === 'object' ? payload.data : payload;
+  if (!fd || typeof fd !== 'object') return null;
+  const pricing = fd?.pricing || {};
+  const offers = fd?.offers || {};
+  const itemTotal = Math.round(Number(pricing.item_total || 0));
+  const deliveryFee = Math.round(Number(pricing.delivery_charge || 0));
+  const taxesAndCharges = Math.round(Number(pricing.taxes_and_charges || 0));
+  const toPay = Math.round(Number(pricing.to_pay || 0));
+  const rawDiscount = Number(offers.coupon_discount || 0);
+  const couponCode = rawDiscount > 0 ? offers.coupon_applied || null : null;
+  const couponDiscount = rawDiscount > 0 ? Math.round(rawDiscount) : 0;
+  const itemCount = Number(fd?.item_count || fd?.items?.length || 0);
+  if (!toPay && !itemTotal && !itemCount) return null;
+  return {
+    cartId: fd?.cart_id || null,
+    stagedTotal: toPay || itemTotal,
+    itemTotal,
+    deliveryFee,
+    taxesAndCharges,
+    couponCode,
+    couponDiscount,
+    itemCount,
+  };
+}
 
 const GEMINI_TIMEOUT_MS = 15_000;
 const MAX_ERROR_LEN = 200;
@@ -214,73 +494,413 @@ function pickSearchArgs(server, rawArgs, resolvedAddr) {
 }
 
 async function runDeterministicPipeline(input, trace, preResolved = null) {
-  const result = computePlan(input);
-  const defaultAddressId = result.plan.input.campusDropPoint;
+  const foodLive = isServerLive('food');
+  const imLive = isServerLive('im');
+  const lastTrace = () => trace[trace.length - 1];
+  const lastWasLive = () => lastTrace()?.mode === 'live';
 
-  const foodAddr =
-    preResolved?.food || (await resolveServerAddress('food', defaultAddressId, trace));
-  if (foodAddr.addressId) {
-    const foodSearchArgs = {
-      addressId: foodAddr.addressId,
-      query: 'bulk meal box biryani thali',
-      ...(foodAddr.mode === 'live' ? {} : { tier: result.plan.tier }),
+  if (!foodLive && !imLive) {
+    const result = computePlan(input);
+    const defaultAddressId = result.plan.input.campusDropPoint;
+
+    const foodAddr =
+      preResolved?.food || (await resolveServerAddress('food', defaultAddressId, trace));
+    if (foodAddr.addressId) {
+      await callMcpTool(
+        'food',
+        'search_restaurants',
+        {
+          addressId: foodAddr.addressId,
+          query: 'bulk meal box biryani thali',
+          tier: result.plan.tier,
+        },
+        trace,
+      );
+    }
+    for (const r of result.foodCart.restaurants) {
+      await callMcpTool('food', 'get_restaurant_menu', { restaurantId: r.restaurantId }, trace);
+    }
+
+    const imAddr = preResolved?.im || (await resolveServerAddress('im', defaultAddressId, trace));
+    if (imAddr.addressId) {
+      await callMcpTool(
+        'im',
+        'search_products',
+        {
+          addressId: imAddr.addressId,
+          query: 'water bottles juice snack crates plates cups cutlery',
+        },
+        trace,
+      );
+    }
+
+    await callMcpTool(
+      'food',
+      'update_food_cart',
+      {
+        restaurants: result.foodCart.restaurants.map((r) => ({
+          restaurantId: r.restaurantId,
+          items: r.items.map((i) => ({ menuItemId: i.menuItemId, quantity: i.quantity })),
+        })),
+        totalBoxes: result.foodCart.totalBoxes,
+        billTotal: result.foodCart.bill.total,
+        scheduledSlot: result.foodCart.slot.label,
+      },
+      trace,
+    );
+    if (foodAddr.addressId) {
+      await callMcpTool('food', 'fetch_food_coupons', { addressId: foodAddr.addressId }, trace);
+    }
+    await callMcpTool(
+      'im',
+      'update_cart',
+      {
+        items: result.imCart.items.map((i) => ({
+          spinId: i.spinId,
+          skuId: i.skuId,
+          quantity: i.quantity,
+        })),
+        billTotal: result.imCart.bill.total,
+        scheduledSlot: result.imCart.slot.label,
+      },
+      trace,
+    );
+
+    return {
+      ...result,
+      resolvedAddresses: {
+        food: foodAddr.addressId,
+        im: imAddr.addressId,
+      },
     };
-    await callMcpTool('food', 'search_restaurants', foodSearchArgs, trace);
-  }
-  for (const r of result.foodCart.restaurants) {
-    await callMcpTool('food', 'get_restaurant_menu', { restaurantId: r.restaurantId }, trace);
   }
 
-  const imAddr = preResolved?.im || (await resolveServerAddress('im', defaultAddressId, trace));
-  if (imAddr.addressId) {
+  // Live MCP path (paced + cached + exact Swiggy schemas + 1:1 cart readback sync)
+  if (!hasLiveAddressesLoaded()) {
+    const addrServer = imLive ? 'im' : 'food';
+    const addrRes = await callMcpTool(addrServer, 'get_addresses', { page: 1, pageSize: 10 }, trace);
+    if (lastWasLive()) {
+      updateLiveAddressesFromResult(addrServer, addrRes);
+    }
+  }
+
+  const { addresses, source: addressSource } = getEffectiveAddresses();
+  const validated = validateEventInput(input, { addresses });
+  const address = validated.address;
+  const locKey = address.source === 'live' ? address.addressId : `${address.lat},${address.lng}`;
+
+  let liveSkus = null;
+  if (imLive) {
+    const queries = [
+      { query: 'water bottle', category: 'Beverages', gst: 0.18, hsn: '2201' },
+      { query: 'fruit juice', category: 'Beverages', gst: 0.12, hsn: '2202' },
+      { query: 'chips snacks', category: 'Snacks', gst: 0.12, hsn: '2106' },
+    ];
+    const found = [];
+    const seenSpins = new Set();
+    for (const q of queries) {
+      const cacheKey = `im:${locKey}:${q.query}`;
+      let sku = getCachedLiveSearch(cacheKey);
+      if (!sku) {
+        const searchRes = await callMcpTool(
+          'im',
+          'search_products',
+          { ...buildLocationArgs(address), query: q.query },
+          trace,
+        );
+        if (lastWasLive()) {
+          sku = parseLiveImProducts(searchRes, q.category, q.gst, q.hsn);
+          if (sku) setCachedLiveSearch(cacheKey, sku);
+        }
+      }
+      if (sku && !seenSpins.has(sku.spinId)) {
+        seenSpins.add(sku.spinId);
+        found.push(sku);
+      }
+    }
+    if (found.length > 0) liveSkus = found;
+  }
+
+  let liveRestaurants = null;
+  if (foodLive) {
+    const restCacheKey = `food:${locKey}:restaurants`;
+    let candidates = getCachedLiveSearch(restCacheKey);
+    if (!candidates) {
+      const restRes = await callMcpTool(
+        'food',
+        'search_restaurants',
+        { ...buildLocationArgs(address), query: 'biryani thali meal' },
+        trace,
+      );
+      if (lastWasLive()) {
+        candidates = parseLiveFoodRestaurants(restRes).slice(0, 3);
+        if (candidates.length > 0) setCachedLiveSearch(restCacheKey, candidates);
+      } else {
+        candidates = [];
+      }
+    }
+
+    const needed = validated.headcount > 80 ? 2 : 1;
+    const resolved = [];
+    for (const cand of candidates) {
+      if (resolved.length >= needed) break;
+      const menuCacheKey = `food:${locKey}:menu:${cand.restaurantId}`;
+      let parsedMenu = getCachedLiveSearch(menuCacheKey);
+      if (!parsedMenu) {
+        const menuRes =
+          address.source === 'live'
+            ? await callMcpTool(
+                'food',
+                'get_restaurant_menu',
+                { addressId: address.addressId, restaurantId: cand.restaurantId, page: 1, pageSize: 5 },
+                trace,
+              )
+            : await callMcpTool(
+                'food',
+                'search_menu',
+                {
+                  ...buildLocationArgs(address),
+                  query: 'biryani thali bowl',
+                  restaurantIdOfAddedItem: cand.restaurantId,
+                },
+                trace,
+              );
+        if (lastWasLive()) {
+          parsedMenu = parseLiveMenuItems(menuRes);
+          if (parsedMenu.vegBox && parsedMenu.nonVegBox) {
+            setCachedLiveSearch(menuCacheKey, parsedMenu);
+          }
+        }
+      }
+      if (parsedMenu?.vegBox && parsedMenu?.nonVegBox) {
+        resolved.push({
+          ...cand,
+          tier: 'live',
+          gstin: 'Live Swiggy Partner',
+          fssai: '',
+          hsnSac: '996331',
+          gstRate: 0.05,
+          packagingPerBox: 4,
+          vegBox: parsedMenu.vegBox,
+          nonVegBox: parsedMenu.nonVegBox,
+        });
+      }
+    }
+    if (resolved.length > 0) liveRestaurants = resolved;
+  }
+
+  const result = computePlan(input, { addresses, liveSkus, liveRestaurants });
+
+  if (foodLive) {
+    if (result.foodCart.dataSource === 'live' && result.foodCart.restaurants.length > 0) {
+      const k1 = result.foodCart.restaurants[0];
+      const stageRes = await callMcpTool(
+        'food',
+        'update_food_cart',
+        {
+          restaurantId: k1.restaurantId,
+          restaurantName: k1.name,
+          ...buildLocationArgs(address),
+          cartItems: k1.items.map((i) => ({
+            menu_item_id: String(i.menuItemId),
+            quantity: i.quantity,
+          })),
+        },
+        trace,
+      );
+      if (lastWasLive()) {
+        k1.stageStatus = 'staged';
+        k1.stageError = null;
+        const foodReadback = parseLiveFoodCartResponse(stageRes);
+        k1.liveSwiggyCart = foodReadback;
+        if (foodReadback?.stagedTotal > 0) {
+          k1.bill = {
+            ...k1.bill,
+            subtotal: foodReadback.itemTotal,
+            packaging: 0,
+            deliveryFee: foodReadback.deliveryFee,
+            gst: foodReadback.taxesAndCharges,
+            cgst: Math.round((foodReadback.taxesAndCharges / 2) * 100) / 100,
+            sgst: Math.round((foodReadback.taxesAndCharges / 2) * 100) / 100,
+            couponCode: foodReadback.couponCode,
+            couponDiscount: foodReadback.couponDiscount,
+            total: foodReadback.stagedTotal,
+          };
+          result.foodCart.bill = result.foodCart.restaurants.reduce(
+            (acc, o) => ({
+              subtotal: acc.subtotal + (o.bill.subtotal || 0),
+              packaging: acc.packaging + (o.bill.packaging || 0),
+              deliveryFee: acc.deliveryFee + (o.bill.deliveryFee || 0),
+              gst: acc.gst + (o.bill.gst || 0),
+              cgst: Math.round((acc.cgst + (o.bill.cgst || 0)) * 100) / 100,
+              sgst: Math.round((acc.sgst + (o.bill.sgst || 0)) * 100) / 100,
+              couponDiscount: (acc.couponDiscount || 0) + (o.bill.couponDiscount || 0),
+              couponCode: acc.couponCode || o.bill.couponCode || null,
+              total: acc.total + (o.bill.total || 0),
+            }),
+            {
+              subtotal: 0,
+              packaging: 0,
+              deliveryFee: 0,
+              gst: 0,
+              cgst: 0,
+              sgst: 0,
+              couponDiscount: 0,
+              couponCode: null,
+              total: 0,
+            },
+          );
+        }
+      } else {
+        k1.stageStatus = 'error';
+        k1.stageError = lastTrace()?.response?.fallbackError || 'Live Food cart staging failed.';
+      }
+      if (result.foodCart.restaurants.length > 1) {
+        result.foodCart.restaurants[1].stageStatus = 'queued';
+        result.foodCart.sequentialStaging = true;
+      }
+    } else {
+      result.foodCart.stageStatus = 'error';
+      result.foodCart.stageError =
+        lastTrace()?.response?.fallbackError ||
+        'Live Food discovery fell back (check JSON-RPC Trace); showing simulated kitchens instead.';
+    }
+  } else {
+    await callMcpTool(
+      'food',
+      'search_restaurants',
+      { addressId: address.addressId, query: 'bulk meal box biryani thali', tier: result.plan.tier },
+      trace,
+    );
+    for (const r of result.foodCart.restaurants) {
+      await callMcpTool('food', 'get_restaurant_menu', { restaurantId: r.restaurantId }, trace);
+    }
+    await callMcpTool(
+      'food',
+      'update_food_cart',
+      {
+        restaurants: result.foodCart.restaurants.map((r) => ({
+          restaurantId: r.restaurantId,
+          items: r.items.map((i) => ({ menuItemId: i.menuItemId, quantity: i.quantity })),
+        })),
+        totalBoxes: result.foodCart.totalBoxes,
+        billTotal: result.foodCart.bill.total,
+        scheduledSlot: result.foodCart.slot.label,
+      },
+      trace,
+    );
+    await callMcpTool('food', 'fetch_food_coupons', { addressId: address.addressId }, trace);
+  }
+
+  if (imLive) {
+    if (result.imCart.dataSource === 'live' && result.imCart.items.length > 0) {
+      const imStageRes = await callMcpTool(
+        'im',
+        'update_cart',
+        {
+          ...buildLocationArgs(address, { forImUpdateCart: true }),
+          items: result.imCart.items.map((i) => ({
+            spinId: i.spinId,
+            ...(i.skuId ? { skuId: i.skuId } : {}),
+            quantity: i.liveCartQuantity || i.quantity,
+          })),
+        },
+        trace,
+      );
+      if (lastWasLive()) {
+        result.imCart.stageStatus = 'staged';
+        result.imCart.stageError = null;
+        const readback = parseLiveImCartResponse(imStageRes);
+        if (readback) {
+          let clampedCount = 0;
+          result.imCart.items = result.imCart.items.map((item) => {
+            const match = readback.itemsBySpin[item.spinId];
+            if (!match) return item;
+            const plannedQuantity = item.quantity;
+            if (match.quantity < plannedQuantity) clampedCount += 1;
+            return {
+              ...item,
+              plannedQuantity,
+              actualCartQty: match.quantity,
+              quantity: match.quantity,
+              unitLabel: match.itemVariant || item.unitLabel,
+              unitPrice: match.unitPrice || item.unitPrice,
+              lineSubtotal: match.lineTotal,
+              actualLineTotal: match.lineTotal,
+              reducedReason: match.reducedReason || null,
+            };
+          });
+          result.imCart.totalItemsCount = result.imCart.items.reduce((s, i) => s + i.quantity, 0);
+          result.imCart.bill = {
+            ...result.imCart.bill,
+            subtotal: readback.itemTotal,
+            gst: 0,
+            cgst: 0,
+            sgst: 0,
+            gstIncludedInMrp: true,
+            handlingFee: readback.handlingFee,
+            deliveryFee: readback.deliveryFee,
+            total: readback.stagedTotal,
+          };
+          result.imCart.liveSwiggyCart = {
+            stagedTotal: readback.stagedTotal,
+            itemCount: readback.itemCount,
+            clampedCount,
+            cartId: readback.cartId,
+          };
+        }
+      } else {
+        result.imCart.stageStatus = 'error';
+        result.imCart.stageError =
+          lastTrace()?.response?.fallbackError || 'Live Instamart cart staging failed.';
+      }
+    } else {
+      result.imCart.stageStatus = 'error';
+      result.imCart.stageError =
+        lastTrace()?.response?.fallbackError ||
+        'Live Instamart discovery fell back (check JSON-RPC Trace); showing simulated items instead.';
+    }
+  } else {
     await callMcpTool(
       'im',
       'search_products',
+      { addressId: address.addressId, query: 'water bottles juice snack crates plates cups cutlery' },
+      trace,
+    );
+    await callMcpTool(
+      'im',
+      'update_cart',
       {
-        addressId: imAddr.addressId,
-        query: 'water bottles juice snack crates plates cups cutlery',
+        items: result.imCart.items.map((i) => ({
+          spinId: i.spinId,
+          skuId: i.skuId,
+          quantity: i.quantity,
+        })),
+        billTotal: result.imCart.bill.total,
+        scheduledSlot: result.imCart.slot.label,
       },
       trace,
     );
   }
 
-  await callMcpTool(
-    'food',
-    'update_food_cart',
-    {
-      restaurants: result.foodCart.restaurants.map((r) => ({
-        restaurantId: r.restaurantId,
-        items: r.items.map((i) => ({ menuItemId: i.menuItemId, quantity: i.quantity })),
-      })),
-      totalBoxes: result.foodCart.totalBoxes,
-      billTotal: result.foodCart.bill.total,
-      scheduledSlot: result.foodCart.slot.label,
-    },
-    trace,
-  );
-  if (foodAddr.addressId) {
-    await callMcpTool('food', 'fetch_food_coupons', { addressId: foodAddr.addressId }, trace);
-  }
-  await callMcpTool(
-    'im',
-    'update_cart',
-    {
-      items: result.imCart.items.map((i) => ({
-        spinId: i.spinId,
-        skuId: i.skuId,
-        quantity: i.quantity,
-      })),
-      billTotal: result.imCart.bill.total,
-      scheduledSlot: result.imCart.slot.label,
-    },
-    trace,
-  );
+  result.plan.foodTotal = result.foodCart.bill.total;
+  result.plan.instamartTotal = result.imCart.bill.total;
+  result.plan.grandTotal = result.plan.foodTotal + result.plan.instamartTotal;
+  result.plan.buffer = result.plan.budgetCap - result.plan.grandTotal;
+  result.plan.withinBudget = result.plan.buffer >= 0;
+  result.plan.perHeadActual =
+    Math.round((result.plan.grandTotal / result.plan.headcount) * 100) / 100;
+  result.plan.utilizationPct =
+    Math.round((result.plan.grandTotal / result.plan.budgetCap) * 10000) / 100;
+  result.invoicePack = buildInvoicePack(result.plan, result.foodCart, result.imCart);
 
   return {
     ...result,
+    addresses,
+    addressSource,
     resolvedAddresses: {
-      food: foodAddr.addressId,
-      im: imAddr.addressId,
+      food: address.source === 'live' ? address.addressId : null,
+      im: address.source === 'live' ? address.addressId : null,
     },
   };
 }
@@ -302,7 +922,9 @@ export async function orchestrateConciergePlan(rawInput = {}, options = {}) {
     usePrompt && sanitizedPrompt
       ? parsePromptFallback(sanitizedPrompt, { ...safeRaw, prompt: sanitizedPrompt })
       : { ...safeRaw, prompt: sanitizedPrompt };
-  const baseInput = validateEventInput(candidateInput);
+  const baseInput = validateEventInput(candidateInput, {
+    addresses: getEffectiveAddresses().addresses,
+  });
 
   const model = getGeminiModel();
   const apiKey = getGeminiApiKey();
