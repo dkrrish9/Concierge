@@ -73,7 +73,7 @@ Swiggy MCP uses **per-user OAuth 2.1 (phone + OTP)** — **not** a static develo
 
 ## 4. Gemini API Contract (`server/gemini.js`)
 
-- **Endpoint:** `POST https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent` (`15s` `AbortSignal.timeout`; **`temperature` is intentionally omitted** because it is deprecated/unsupported on `gemini-3.5-flash-lite`)
+- **Endpoint:** `POST https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent` (`30s` `AbortSignal.timeout`; **`temperature` is intentionally omitted** because it is deprecated/unsupported on `gemini-3.5-flash-lite`)
 - **Auth header:** `x-goog-api-key: ${GEMINI_API_KEY}` (`.trim()`med; never put in query string logs or client bundle)
 - **Default `GEMINI_MODEL`:** `gemini-3.5-flash-lite` (`.trim()`med; overridable via `.env`; verify model availability on your key once connected)
 - **Declared `functionDeclarations` (4 tools):**
