@@ -1,11 +1,11 @@
-import React, { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Terminal, X } from 'lucide-react';
 
 const FILTERS = [
   { id: 'all', label: 'All' },
-  { id: 'food', label: 'Food MCP' },
-  { id: 'im', label: 'Instamart MCP' },
-  { id: 'gemini', label: 'Gemini Tools' },
+  { id: 'food', label: 'Food' },
+  { id: 'im', label: 'Instamart' },
+  { id: 'gemini', label: 'Gemini' },
 ];
 
 const SERVER_TAG = {
@@ -14,14 +14,152 @@ const SERVER_TAG = {
   gemini: 'bg-[#1f4f82] text-[#d6ebff]',
 };
 
-export default function TraceDrawer({ open, onClose, trace }) {
+const SERVER_LABEL = {
+  food: 'FOOD',
+  im: 'IM',
+  gemini: 'GEMINI',
+};
+
+const MODE_BADGE = {
+  live: 'bg-[#155c33] text-[#c8f7d9]',
+  'simulated-fallback': 'bg-warn-bg text-warn-ink',
+  fallback: 'bg-warn-bg text-warn-ink',
+  simulated: 'bg-[#4e3440] text-[#ebd5de]',
+};
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function safeStringify(value) {
+  const seen = new WeakSet();
+  try {
+    return JSON.stringify(
+      value,
+      (_key, val) => {
+        if (typeof val === 'bigint') return val.toString();
+        if (val && typeof val === 'object') {
+          if (seen.has(val)) return '[Circular]';
+          seen.add(val);
+        }
+        return val;
+      },
+      2,
+    );
+  } catch {
+    return '[Unserializable payload]';
+  }
+}
+
+function formatTimestamp(ts) {
+  if (!ts) return null;
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return String(ts);
+  return date.toLocaleTimeString('en-IN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
+
+export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
   const [filter, setFilter] = useState('all');
   const [expanded, setExpanded] = useState({});
+  const dialogRef = useRef(null);
+  const closeBtnRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+  const wasOpenRef = useRef(false);
+
+  onCloseRef.current = onClose;
+
+  const traceSignature = trace.length === 0 ? '' : String(trace[0]?.id ?? '');
+
+  useEffect(() => {
+    setExpanded({});
+  }, [traceSignature]);
+
+  useEffect(() => {
+    if (!open) {
+      if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        triggerRef?.current?.focus?.();
+      }
+      return undefined;
+    }
+
+    wasOpenRef.current = true;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    closeBtnRef.current?.focus();
+
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCloseRef.current?.();
+        return;
+      }
+      if (e.key !== 'Tab' || !dialogRef.current) return;
+      const focusables = [...dialogRef.current.querySelectorAll(FOCUSABLE_SELECTOR)];
+      if (focusables.length === 0) {
+        e.preventDefault();
+        dialogRef.current.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === first || !dialogRef.current.contains(document.activeElement)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (
+        document.activeElement === last ||
+        !dialogRef.current.contains(document.activeElement)
+      ) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [open, triggerRef]);
+
+  const filtered = useMemo(
+    () => (filter === 'all' ? trace : trace.filter((t) => t.server === filter)),
+    [filter, trace],
+  );
 
   if (!open) return null;
 
-  const filtered = filter === 'all' ? trace : trace.filter((t) => t.server === filter);
+  const liveCount = trace.filter((t) => t.mode === 'live').length;
+  const simCount = trace.length - liveCount;
+  let summaryLabel = 'Simulated';
+  let summaryClass = MODE_BADGE.simulated;
+  if (liveCount > 0 && simCount === 0) {
+    summaryLabel = 'Live';
+    summaryClass = MODE_BADGE.live;
+  } else if (liveCount > 0) {
+    summaryLabel = `${liveCount} live · ${simCount} sim`;
+    summaryClass = MODE_BADGE['simulated-fallback'];
+  }
+
+  const allExpanded = filtered.length > 0 && filtered.every((entry) => Boolean(expanded[entry.id]));
   const toggle = (id) => setExpanded((prev) => ({ ...prev, [id]: !prev[id] }));
+  const toggleAll = () => {
+    setExpanded((prev) => {
+      const next = { ...prev };
+      for (const entry of filtered) {
+        next[entry.id] = !allExpanded;
+      }
+      return next;
+    });
+  };
+
+  const activeFilterLabel = FILTERS.find((f) => f.id === filter)?.label || 'selected';
 
   return (
     <div
@@ -29,96 +167,141 @@ export default function TraceDrawer({ open, onClose, trace }) {
       onClick={onClose}
     >
       <aside
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="trace-drawer-title"
+        tabIndex={-1}
         className="flex h-full w-[min(620px,96vw)] flex-col bg-[#1c1015] text-[#f6e9ed] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3 border-b border-white/12 px-5 py-4">
-          <h2 className="m-0 flex items-center gap-2 text-base font-bold">
-            <Terminal size={17} />
-            Live MCP JSON-RPC Trace
+          <h2 id="trace-drawer-title" className="m-0 flex flex-wrap items-center gap-2 text-base font-bold">
+            <Terminal size={17} aria-hidden="true" />
+            MCP JSON-RPC Trace
+            <span className={`rounded-full px-2 py-0.5 text-[0.68rem] font-bold ${summaryClass}`}>
+              {summaryLabel}
+            </span>
             <span className="rounded-full bg-white/20 px-2 py-0.5 font-mono text-[0.7rem]">
               {trace.length}
             </span>
           </h2>
           <button
-            className="grid cursor-pointer place-items-center rounded-lg border border-white/20 p-1.5 text-white hover:bg-white/10"
+            ref={closeBtnRef}
+            type="button"
+            className="grid shrink-0 cursor-pointer place-items-center rounded-lg border border-white/20 p-1.5 text-white hover:bg-white/10"
             onClick={onClose}
             aria-label="Close trace drawer"
           >
-            <X size={17} />
+            <X size={17} aria-hidden="true" />
           </button>
         </div>
 
-        <div className="flex flex-wrap gap-1.5 border-b border-white/8 px-5 py-2.5">
-          {FILTERS.map((f) => (
-            <button
-              key={f.id}
-              className={`cursor-pointer rounded-full border px-2.5 py-1 text-[0.73rem] font-semibold transition ${
-                filter === f.id
-                  ? 'border-burgundy-700 bg-burgundy-700 text-white'
-                  : 'border-white/20 bg-transparent text-[#e6ced6] hover:bg-white/10'
-              }`}
-              onClick={() => setFilter(f.id)}
-            >
-              {f.label} ({f.id === 'all' ? trace.length : trace.filter((t) => t.server === f.id).length})
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 px-5 py-2.5">
+          <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter trace entries">
+            {FILTERS.map((f) => {
+              const count =
+                f.id === 'all' ? trace.length : trace.filter((t) => t.server === f.id).length;
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  aria-pressed={filter === f.id}
+                  className={`cursor-pointer rounded-full border px-2.5 py-1 text-[0.73rem] font-semibold transition ${
+                    filter === f.id
+                      ? 'border-burgundy-700 bg-burgundy-700 text-white'
+                      : 'border-white/20 bg-transparent text-[#e6ced6] hover:bg-white/10'
+                  }`}
+                  onClick={() => setFilter(f.id)}
+                >
+                  {f.label} ({count})
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            disabled={filtered.length === 0}
+            className="cursor-pointer rounded-full border border-white/20 px-2.5 py-1 text-[0.72rem] font-semibold text-[#e6ced6] transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-45"
+            onClick={toggleAll}
+          >
+            {allExpanded ? 'Collapse All' : 'Expand All'}
+          </button>
         </div>
 
-        <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto px-4 pt-3.5 pb-7">
+        <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto px-4 pt-3.5 pb-4">
           {filtered.length === 0 ? (
             <p className="text-[0.84rem] text-[#cbb1ba]">
-              No tool calls recorded for this filter yet. Click “Update Deterministic Plan” to stream
-              Food MCP &amp; Instamart MCP calls.
+              {trace.length === 0
+                ? 'No tool calls recorded yet. Update the plan or approve a cart to inspect Food, Instamart, and Gemini calls.'
+                : `No ${activeFilterLabel} tool calls recorded yet for this plan.`}
             </p>
           ) : (
             filtered.map((entry) => {
               const isOpen = Boolean(expanded[entry.id]);
+              const panelId = `trace-panel-${entry.id}`;
+              const formattedTime = formatTimestamp(entry.timestamp);
+              const payload = {
+                endpoint: entry.endpoint,
+                method: entry.method,
+                request: entry.request,
+                response: entry.response,
+                ...(entry.error !== undefined ? { error: entry.error } : {}),
+              };
               return (
                 <div
-                  className="overflow-hidden rounded-[10px] border border-white/12 bg-white/4"
+                  className="shrink-0 overflow-hidden rounded-[10px] border border-white/12 bg-white/4"
                   key={entry.id}
                 >
                   <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    aria-controls={panelId}
                     className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2.5 text-left text-[0.78rem]"
                     onClick={() => toggle(entry.id)}
                   >
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      {isOpen ? (
+                        <ChevronDown size={14} className="shrink-0" aria-hidden="true" />
+                      ) : (
+                        <ChevronRight size={14} className="shrink-0" aria-hidden="true" />
+                      )}
                       <span
                         className={`rounded-[5px] px-1.5 py-0.5 text-[0.67rem] font-bold uppercase ${
                           SERVER_TAG[entry.server] || 'bg-[#4e3440] text-[#ebd5de]'
                         }`}
                       >
-                        {entry.server}
+                        {SERVER_LABEL[entry.server] || entry.server}
                       </span>
-                      <span className="font-mono font-semibold text-white">{entry.tool}</span>
+                      <span className="break-all font-mono font-semibold text-white">
+                        {entry.tool || entry.method || 'call'}
+                      </span>
                       <span
                         className={`rounded-[5px] px-1.5 py-0.5 text-[0.67rem] font-bold uppercase ${
-                          entry.mode === 'live'
-                            ? 'bg-[#155c33] text-[#c8f7d9]'
-                            : 'bg-[#4e3440] text-[#ebd5de]'
+                          MODE_BADGE[entry.mode] || MODE_BADGE.simulated
                         }`}
                       >
                         {entry.mode}
                       </span>
                     </div>
-                    <span className="font-mono text-[0.7rem] text-[#cbb1ba]">
-                      {entry.durationMs} ms
-                    </span>
+                    <div className="flex shrink-0 flex-col items-end gap-0.5 text-right">
+                      <span className="shrink-0 whitespace-nowrap font-mono text-[0.7rem] text-[#cbb1ba]">
+                        {entry.durationMs} ms
+                      </span>
+                      {formattedTime && (
+                        <span className="whitespace-nowrap font-mono text-[0.64rem] text-[#aa8e98]">
+                          {formattedTime}
+                        </span>
+                      )}
+                    </div>
                   </button>
                   {isOpen && (
-                    <pre className="m-0 max-h-65 overflow-x-auto border-t border-white/10 bg-[#12090d] px-3 py-2.5 font-mono text-[0.69rem] text-[#f0dbe2]">
-                      {JSON.stringify(
-                        {
-                          endpoint: entry.endpoint,
-                          method: entry.method,
-                          request: entry.request,
-                          response: entry.response,
-                        },
-                        null,
-                        2,
-                      )}
+                    <pre
+                      id={panelId}
+                      tabIndex={0}
+                      className="m-0 max-h-65 overflow-y-auto whitespace-pre-wrap break-words border-t border-white/10 bg-[#12090d] px-3 py-2.5 font-mono text-[0.69rem] text-[#f0dbe2]"
+                    >
+                      {safeStringify(payload)}
                     </pre>
                   )}
                 </div>
@@ -126,6 +309,11 @@ export default function TraceDrawer({ open, onClose, trace }) {
             })
           )}
         </div>
+
+        <p className="m-0 border-t border-white/8 px-5 py-2.5 text-[0.71rem] text-[#cbb1ba]">
+          Review live <code className="font-mono text-[#e6ced6]">get_addresses</code> output before
+          sharing screen recordings.
+        </p>
       </aside>
     </div>
   );

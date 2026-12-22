@@ -5,20 +5,32 @@
   --color-burgundy-900: #5b1228;
   --color-burgundy-800: #721936;
   --color-burgundy-700: #8c2244;
+  --color-hero-end: #832241;
+  --color-hero-accent: #f4c8d4;
+  --color-hero-muted: #f6e1e7;
   --color-blush-50: #fef9fa;
   --color-blush-100: #fcf1f4;
   --color-blush-200: #f7e3e9;
+  --color-ai-bg: #f8eff2;
+  --color-bg-glow: #f9e9ee;
+  --color-bg-end: #faf7f8;
   --color-rose-border: #e8ccd5;
   --color-rose-strong: #d6a9b7;
   --color-ink: #241017;
   --color-ink-muted: #664b54;
-  --color-ink-subtle: #8b6f78;
+  --color-ink-subtle: #785c65;
   --color-veg: #197a42;
+  --color-veg-ink: #155c33;
   --color-veg-bg: #eaf6ef;
+  --color-veg-border: #b7dec7;
   --color-nonveg: #b33227;
   --color-nonveg-bg: #fbece9;
+  --color-nonveg-border: #f0c0bb;
   --color-im: #c84b14;
+  --color-im-deep: #b84210;
+  --color-im-ink: #a83c0f;
   --color-im-bg: #fff1e9;
+  --color-im-border: #f3c8b2;
   --color-warn-bg: #fff5e5;
   --color-warn-ink: #8f4d00;
   --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -29,14 +41,36 @@
 @layer base {
   html,
   body {
-    background: radial-gradient(circle at top right, #f9e9ee 0%, var(--color-blush-50) 42%, #faf7f8 100%);
+    background: radial-gradient(
+      circle at top right,
+      var(--color-bg-glow) 0%,
+      var(--color-blush-50) 42%,
+      var(--color-bg-end) 100%
+    );
     color: var(--color-ink);
     font-family: var(--font-sans);
     line-height: 1.48;
     -webkit-font-smoothing: antialiased;
   }
 
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+
   @media print {
+    @page {
+      size: landscape;
+      margin: 12mm;
+    }
+
+    html,
     body {
       background: #fff !important;
     }

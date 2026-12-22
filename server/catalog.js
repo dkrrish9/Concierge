@@ -37,6 +37,7 @@ export const CAMPUS_ADDRESSES = [
 ];
 
 // Restaurant tiers let the deterministic planner pick kitchens that fit the per-head budget cap.
+// All GSTINs (mod-36 valid format) and FSSAI numbers below are synthetic placeholders, not live registrations.
 export const FOOD_RESTAURANTS = [
   {
     restaurantId: 'rest_campus_tiffin_01',
@@ -47,7 +48,7 @@ export const FOOD_RESTAURANTS = [
     tier: 'value',
     availabilityStatus: 'OPEN',
     maxBoxesPerSlot: 160,
-    gstin: '29AABCC1042M1Z5',
+    gstin: '29AABCC1042M1ZQ',
     fssai: '11223344001042',
     hsnSac: '996331',
     gstRate: 0.05,
@@ -78,7 +79,7 @@ export const FOOD_RESTAURANTS = [
     tier: 'value',
     availabilityStatus: 'OPEN',
     maxBoxesPerSlot: 160,
-    gstin: '29AABCA2091K1Z2',
+    gstin: '29AABCA2091K1ZL',
     fssai: '11223344002091',
     hsnSac: '996331',
     gstRate: 0.05,
@@ -109,14 +110,14 @@ export const FOOD_RESTAURANTS = [
     tier: 'standard',
     availabilityStatus: 'OPEN',
     maxBoxesPerSlot: 180,
-    gstin: '29AABCS3814P1Z8',
+    gstin: '29AABCS3814P1ZW',
     fssai: '11223344003814',
     hsnSac: '996331',
     gstRate: 0.05,
     packagingPerBox: 4,
     vegBox: {
       menuItemId: 'mi_srk_veg_01',
-      name: 'Paneer Dum Biryani + Mirchi Ka Salan Box',
+      name: 'Paneer Dum Biryani + Mint Raita & Gravy Box',
       description: 'Sealed bulk meal box, mint raita, roasted paneer',
       price: 128,
       isVeg: true,
@@ -140,7 +141,7 @@ export const FOOD_RESTAURANTS = [
     tier: 'standard',
     availabilityStatus: 'OPEN',
     maxBoxesPerSlot: 180,
-    gstin: '29AABCB4412R1Z1',
+    gstin: '29AABCB4412R1ZD',
     fssai: '11223344004412',
     hsnSac: '996331',
     gstRate: 0.05,
@@ -156,7 +157,7 @@ export const FOOD_RESTAURANTS = [
     nonVegBox: {
       menuItemId: 'mi_bme_nv_01',
       name: 'Butter Chicken + Herb Rice + Paratha Box',
-      description: 'Creamy butter chicken, herb rice, flaky paratha',
+      description: 'Cashew-free creamy butter chicken, herb rice, flaky paratha',
       price: 146,
       isVeg: false,
       allergens: ['dairy', 'gluten'],
@@ -171,7 +172,7 @@ export const FOOD_RESTAURANTS = [
     tier: 'premium',
     availabilityStatus: 'OPEN',
     maxBoxesPerSlot: 160,
-    gstin: '29AABCD5920T1Z6',
+    gstin: '29AABCD5920T1Z0',
     fssai: '11223344005920',
     hsnSac: '996331',
     gstRate: 0.05,
@@ -179,7 +180,7 @@ export const FOOD_RESTAURANTS = [
     vegBox: {
       menuItemId: 'mi_dcb_veg_01',
       name: 'Smoked Paneer Bowl + Brownie Bento',
-      description: 'Chargrilled paneer, herb pilaf, slaw, walnut-free brownie',
+      description: 'Chargrilled paneer, herb pilaf, vinegar slaw (eggless dressing), walnut-free eggless brownie',
       price: 182,
       isVeg: true,
       allergens: ['dairy', 'gluten'],
@@ -187,7 +188,7 @@ export const FOOD_RESTAURANTS = [
     nonVegBox: {
       menuItemId: 'mi_dcb_nv_01',
       name: 'Teriyaki Chicken Bento + Brownie',
-      description: 'Glazed chicken, sesame-free fried rice, veggies, brownie',
+      description: 'Glazed chicken, sesame-free fried rice, veggies, eggless brownie',
       price: 205,
       isVeg: false,
       allergens: ['soy', 'gluten', 'dairy'],
@@ -202,7 +203,7 @@ export const FOOD_RESTAURANTS = [
     tier: 'premium',
     availabilityStatus: 'OPEN',
     maxBoxesPerSlot: 160,
-    gstin: '29AABCO6711L1Z4',
+    gstin: '29AABCO6711L1Z6',
     fssai: '11223344006711',
     hsnSac: '996331',
     gstRate: 0.05,
@@ -231,10 +232,13 @@ export const INSTAMART_DARK_STORE = {
   storeId: 'im_ds_koramangala_07',
   name: 'Swiggy Instamart Pod — Campus South',
   distanceKm: 0.8,
-  gstin: '29AABCS9120D1Z3',
+  gstin: '29AABCS9120D1ZI',
+  fssai: '11223344009120',
   handlingFee: 49,
 };
 
+// CAT-02 caveat: GST rates/HSN slabs below are intentionally kept pre-Sep 2025 GST 2.0 resync
+// so Slide 3 / docs/DEMO_AND_FACTS.md reference totals remain intact until a full resync.
 export const INSTAMART_SKUS = [
   {
     spinId: 'spin_water_bisleri_48',
@@ -252,7 +256,7 @@ export const INSTAMART_SKUS = [
   {
     spinId: 'spin_juice_paperboat_30',
     skuId: 'sku_paperboat_200_30',
-    name: 'Paper Boat Assorted Fruit Drinks 200 ml (Pack of 30)',
+    name: 'Assorted Fruit Drinks 150 ml (Pack of 30)',
     category: 'Beverages',
     packSize: 30,
     unitLabel: 'pack',
@@ -266,6 +270,7 @@ export const INSTAMART_SKUS = [
     spinId: 'spin_snacks_mix_25',
     skuId: 'sku_snack_crate_25',
     name: 'Baked Chips & Roasted Makhana Mix (Crate of 25 × 20g)',
+    description: 'Plain salted baked chips and roasted makhana (no masala seasoning)',
     category: 'Snacks',
     packSize: 25,
     unitLabel: 'crate',

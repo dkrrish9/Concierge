@@ -7,26 +7,121 @@ export const MCP_ENDPOINTS = {
 };
 
 const OAUTH_ORIGIN = 'https://mcp.swiggy.com';
+const FETCH_TIMEOUT_MS = 10_000;
+const DISCONNECT_TIMEOUT_MS = 3_000;
+const PKCE_TTL_MS = 10 * 60 * 1000;
+const MAX_PENDING_PKCE = 100;
+const MAX_ERROR_LEN = 200;
+
+function readEnvToken(name) {
+  const val = process.env[name]?.trim();
+  return val || null;
+}
+
+const initialFoodToken = readEnvToken('SWIGGY_FOOD_ACCESS_TOKEN');
+const initialImToken = readEnvToken('SWIGGY_IM_ACCESS_TOKEN');
 
 // Separate per-server session storage — matches Swiggy's isolated Food vs Instamart logins.
 const sessions = {
   food: {
-    accessToken: process.env.SWIGGY_FOOD_ACCESS_TOKEN || null,
-    refreshToken: null,
+    accessToken: initialFoodToken,
     mcpSessionId: null,
+    initialized: false,
     clientId: null,
-    connectedAt: process.env.SWIGGY_FOOD_ACCESS_TOKEN ? new Date().toISOString() : null,
+    registeredRedirectUri: null,
+    connectedAt: initialFoodToken ? new Date().toISOString() : null,
   },
   im: {
-    accessToken: process.env.SWIGGY_IM_ACCESS_TOKEN || null,
-    refreshToken: null,
+    accessToken: initialImToken,
     mcpSessionId: null,
+    initialized: false,
     clientId: null,
-    connectedAt: process.env.SWIGGY_IM_ACCESS_TOKEN ? new Date().toISOString() : null,
+    registeredRedirectUri: null,
+    connectedAt: initialImToken ? new Date().toISOString() : null,
   },
 };
 
 const pendingPkce = new Map();
+const dcrInFlight = new Map();
+
+function httpError(message, status = 400) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function sanitizeText(text, maxLen = MAX_ERROR_LEN) {
+  return String(text ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function assertServer(server) {
+  if (typeof server !== 'string' || !Object.hasOwn(MCP_ENDPOINTS, server)) {
+    throw httpError(`Unknown MCP server: ${String(server)}`, 400);
+  }
+}
+
+function clearAuthSession(server) {
+  const sess = sessions[server];
+  sess.accessToken = null;
+  sess.mcpSessionId = null;
+  sess.initialized = false;
+  sess.connectedAt = null;
+}
+
+function prunePendingPkce(now = Date.now()) {
+  for (const [key, entry] of pendingPkce) {
+    if (now - entry.createdAt > PKCE_TTL_MS) {
+      pendingPkce.delete(key);
+    }
+  }
+}
+
+function assertTrustedOAuthUrl(raw, label) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error(`OAuth discovery returned invalid ${label}.`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`OAuth discovery returned unparseable ${label}.`);
+  }
+  if (parsed.protocol !== 'https:' || parsed.origin !== OAUTH_ORIGIN) {
+    throw new Error(`OAuth discovery returned untrusted ${label} origin.`);
+  }
+  return parsed.toString();
+}
+
+function assertRedirectUri(redirectUri) {
+  if (typeof redirectUri !== 'string' || !redirectUri.trim()) {
+    throw httpError('Invalid OAuth redirectUri.', 400);
+  }
+  let parsed;
+  try {
+    parsed = new URL(redirectUri);
+  } catch {
+    throw httpError('Invalid OAuth redirectUri.', 400);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw httpError('Invalid OAuth redirectUri protocol.', 400);
+  }
+  return parsed.toString();
+}
 
 export function getMcpStatus() {
   return {
@@ -46,14 +141,28 @@ export function getMcpStatus() {
 }
 
 export function disconnectMcp(server) {
-  if (!sessions[server]) throw new Error(`Unknown MCP server: ${server}`);
-  sessions[server] = {
-    accessToken: null,
-    refreshToken: null,
-    mcpSessionId: null,
-    clientId: sessions[server].clientId,
-    connectedAt: null,
-  };
+  assertServer(server);
+  for (const [key, entry] of pendingPkce) {
+    if (entry.server === server) pendingPkce.delete(key);
+  }
+
+  const prev = sessions[server];
+  const prevToken = prev.accessToken;
+  const prevSessionId = prev.mcpSessionId;
+
+  clearAuthSession(server);
+
+  // Best-effort MCP Streamable HTTP session termination without blocking local disconnect.
+  if (prevToken && prevSessionId) {
+    fetch(MCP_ENDPOINTS[server], {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${prevToken}`,
+        'Mcp-Session-Id': prevSessionId,
+      },
+      signal: AbortSignal.timeout(DISCONNECT_TIMEOUT_MS),
+    }).catch(() => {});
+  }
 }
 
 function base64Url(buf) {
@@ -61,36 +170,99 @@ function base64Url(buf) {
 }
 
 async function discoverOAuth() {
-  const res = await fetch(`${OAUTH_ORIGIN}/.well-known/oauth-authorization-server`);
-  if (!res.ok) throw new Error(`OAuth metadata discovery failed (${res.status})`);
-  return res.json();
+  const res = await fetch(`${OAUTH_ORIGIN}/.well-known/oauth-authorization-server`, {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new Error(`OAuth metadata discovery failed (${res.status}): ${sanitizeText(await res.text())}`);
+  }
+  const meta = await res.json();
+  if (meta?.issuer !== undefined) {
+    if (typeof meta.issuer !== 'string' || meta.issuer.replace(/\/+$/, '') !== OAUTH_ORIGIN) {
+      throw new Error('OAuth discovery issuer mismatch.');
+    }
+  }
+  return {
+    registrationEndpoint: assertTrustedOAuthUrl(
+      meta?.registration_endpoint || `${OAUTH_ORIGIN}/auth/register`,
+      'registration_endpoint',
+    ),
+    authorizationEndpoint: assertTrustedOAuthUrl(
+      meta?.authorization_endpoint || `${OAUTH_ORIGIN}/auth/authorize`,
+      'authorization_endpoint',
+    ),
+    tokenEndpoint: assertTrustedOAuthUrl(
+      meta?.token_endpoint || `${OAUTH_ORIGIN}/auth/token`,
+      'token_endpoint',
+    ),
+  };
 }
 
-// Real OAuth 2.1 + PKCE (S256) + Dynamic Client Registration (RFC 7591) for mcp.swiggy.com.
-export async function startOAuthFlow(server, redirectUri) {
-  if (!MCP_ENDPOINTS[server]) throw new Error(`Unknown MCP server: ${server}`);
-  const meta = await discoverOAuth();
-  const registrationEndpoint = meta.registration_endpoint || `${OAUTH_ORIGIN}/auth/register`;
-  const authorizationEndpoint = meta.authorization_endpoint || `${OAUTH_ORIGIN}/auth/authorize`;
-  const tokenEndpoint = meta.token_endpoint || `${OAUTH_ORIGIN}/auth/token`;
+async function ensureClientId(server, registrationEndpoint, redirectUri) {
+  const sess = sessions[server];
+  if (sess.clientId && sess.registeredRedirectUri === redirectUri) {
+    return sess.clientId;
+  }
 
-  if (!sessions[server].clientId) {
+  const existing = dcrInFlight.get(server);
+  if (existing && existing.redirectUri === redirectUri) {
+    return existing.promise;
+  }
+  if (existing) {
+    await existing.promise.catch(() => {});
+    if (sess.clientId && sess.registeredRedirectUri === redirectUri) {
+      return sess.clientId;
+    }
+  }
+
+  const promise = (async () => {
     const regRes = await fetch(registrationEndpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       body: JSON.stringify({
         client_name: `Swiggy Campus Concierge (${server.toUpperCase()})`,
         redirect_uris: [redirectUri],
-        grant_types: ['authorization_code', 'refresh_token'],
+        grant_types: ['authorization_code'],
         response_types: ['code'],
         token_endpoint_auth_method: 'none',
       }),
     });
     if (!regRes.ok) {
-      throw new Error(`Dynamic client registration failed (${regRes.status}): ${await regRes.text()}`);
+      throw new Error(
+        `Dynamic client registration failed (${regRes.status}): ${sanitizeText(await regRes.text())}`,
+      );
     }
     const reg = await regRes.json();
-    sessions[server].clientId = reg.client_id;
+    if (typeof reg?.client_id !== 'string' || !reg.client_id.trim()) {
+      throw new Error('Dynamic client registration returned an invalid client_id.');
+    }
+    sess.clientId = reg.client_id.trim();
+    sess.registeredRedirectUri = redirectUri;
+    return sess.clientId;
+  })().finally(() => {
+    if (dcrInFlight.get(server)?.promise === promise) {
+      dcrInFlight.delete(server);
+    }
+  });
+
+  dcrInFlight.set(server, { redirectUri, promise });
+  return promise;
+}
+
+// Real OAuth 2.1 + PKCE (S256) + Dynamic Client Registration (RFC 7591) for mcp.swiggy.com.
+export async function startOAuthFlow(server, redirectUri) {
+  assertServer(server);
+  const safeRedirectUri = assertRedirectUri(redirectUri);
+  const { registrationEndpoint, authorizationEndpoint, tokenEndpoint } = await discoverOAuth();
+  const clientId = await ensureClientId(server, registrationEndpoint, safeRedirectUri);
+
+  const now = Date.now();
+  prunePendingPkce(now);
+  while (pendingPkce.size >= MAX_PENDING_PKCE) {
+    const oldestKey = pendingPkce.keys().next().value;
+    if (oldestKey === undefined) break;
+    pendingPkce.delete(oldestKey);
   }
 
   const codeVerifier = base64Url(crypto.randomBytes(32));
@@ -100,104 +272,338 @@ export async function startOAuthFlow(server, redirectUri) {
   pendingPkce.set(state, {
     server,
     codeVerifier,
-    redirectUri,
+    redirectUri: safeRedirectUri,
+    clientId,
     tokenEndpoint,
-    createdAt: Date.now(),
+    createdAt: now,
   });
 
   const url = new URL(authorizationEndpoint);
   url.searchParams.set('response_type', 'code');
-  url.searchParams.set('client_id', sessions[server].clientId);
-  url.searchParams.set('redirect_uri', redirectUri);
+  url.searchParams.set('client_id', clientId);
+  url.searchParams.set('redirect_uri', safeRedirectUri);
   url.searchParams.set('code_challenge', codeChallenge);
   url.searchParams.set('code_challenge_method', 'S256');
   url.searchParams.set('scope', 'mcp:tools');
   url.searchParams.set('state', state);
 
-  return url.toString();
+  return { authUrl: url.toString(), state };
 }
 
-export async function completeOAuthFlow(server, code, state) {
+export async function completeOAuthFlow(server, code, state, expectedState) {
+  assertServer(server);
+  const now = Date.now();
+  prunePendingPkce(now);
+
+  if (typeof code !== 'string' || !code.trim() || typeof state !== 'string' || !state.length) {
+    throw httpError('Missing or invalid OAuth code or state.', 400);
+  }
+  if (expectedState !== undefined && expectedState !== null) {
+    if (typeof expectedState !== 'string' || !timingSafeEqualStr(state, expectedState)) {
+      throw httpError('Invalid OAuth state.', 400);
+    }
+  }
+
   const entry = pendingPkce.get(state);
-  if (!entry || entry.server !== server) {
-    throw new Error('Invalid or expired OAuth state.');
+  if (!entry || entry.server !== server || now - entry.createdAt > PKCE_TTL_MS) {
+    if (entry && now - entry.createdAt > PKCE_TTL_MS) pendingPkce.delete(state);
+    throw httpError('Invalid or expired OAuth state.', 400);
   }
   pendingPkce.delete(state);
 
   const body = new URLSearchParams({
     grant_type: 'authorization_code',
-    code,
+    code: code.trim(),
     redirect_uri: entry.redirectUri,
-    client_id: sessions[server].clientId,
+    client_id: entry.clientId,
     code_verifier: entry.codeVerifier,
   });
 
   const res = await fetch(entry.tokenEndpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     body,
   });
   if (!res.ok) {
-    throw new Error(`Token exchange failed (${res.status}): ${await res.text()}`);
+    throw new Error(`Token exchange failed (${res.status}): ${sanitizeText(await res.text())}`);
   }
   const tokens = await res.json();
-  sessions[server].accessToken = tokens.access_token;
-  sessions[server].refreshToken = tokens.refresh_token || null;
+  if (typeof tokens?.access_token !== 'string' || !tokens.access_token.trim()) {
+    throw new Error('Token exchange returned an invalid access_token.');
+  }
+
+  sessions[server].accessToken = tokens.access_token.trim();
   sessions[server].connectedAt = new Date().toISOString();
   sessions[server].mcpSessionId = null;
+  sessions[server].initialized = false;
 }
 
-function parseStreamableResponse(text, contentType) {
-  if (contentType?.includes('text/event-stream')) {
-    const dataLines = text
-      .split('\n')
-      .filter((line) => line.startsWith('data:'))
-      .map((line) => line.slice(5).trim())
-      .filter(Boolean);
-    const last = dataLines[dataLines.length - 1];
-    return last ? JSON.parse(last) : null;
+function idsMatch(a, b) {
+  if (a === undefined || a === null || b === undefined || b === null) return false;
+  return a === b || String(a) === String(b);
+}
+
+function parseSseBlock(block, expectedId) {
+  const dataLines = [];
+  for (const line of block.split(/\r?\n/)) {
+    if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).replace(/^ /, ''));
+    }
   }
-  return text ? JSON.parse(text) : null;
+  if (!dataLines.length) return null;
+  const payload = dataLines.join('\n').trim();
+  if (!payload || payload === '[DONE]') return null;
+  try {
+    const msg = JSON.parse(payload);
+    if (isPlainObject(msg) && idsMatch(msg.id, expectedId)) {
+      return msg;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
-async function liveJsonRpcCall(server, method, params) {
+async function readSseForId(res, expectedId) {
+  if (!res.body) return null;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: true });
+      } else if (done) {
+        buffer += decoder.decode();
+      }
+
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = done ? '' : (blocks.pop() ?? '');
+
+      for (const block of blocks) {
+        const parsed = parseSseBlock(block, expectedId);
+        if (parsed !== null) {
+          await reader.cancel().catch(() => {});
+          return parsed;
+        }
+      }
+
+      if (done) {
+        if (buffer.trim()) {
+          const parsed = parseSseBlock(buffer, expectedId);
+          if (parsed !== null) return parsed;
+        }
+        return null;
+      }
+    }
+  } finally {
+    reader.releaseLock?.();
+  }
+}
+
+async function parseStreamableResponse(res, expectedId) {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('text/event-stream')) {
+    return readSseForId(res, expectedId);
+  }
+  const text = await res.text();
+  if (!text.trim()) return null;
+  return JSON.parse(text);
+}
+
+function extractMcpText(result) {
+  if (!Array.isArray(result?.content)) return '';
+  return result.content
+    .filter((item) => item?.type === 'text' && typeof item.text === 'string')
+    .map((item) => item.text)
+    .join('\n')
+    .trim();
+}
+
+function extractCandidateObjects(result) {
+  const candidates = [];
+  if (isPlainObject(result)) candidates.push(result);
+  if (isPlainObject(result?.structuredContent)) candidates.push(result.structuredContent);
+  if (Array.isArray(result?.content)) {
+    for (const item of result.content) {
+      if (item?.type === 'text' && typeof item.text === 'string') {
+        try {
+          const parsed = JSON.parse(item.text);
+          if (isPlainObject(parsed) || Array.isArray(parsed)) candidates.push(parsed);
+        } catch {
+          // Non-JSON text block; ignore.
+        }
+      }
+    }
+  }
+  return candidates;
+}
+
+export function extractAddresses(result) {
+  for (const candidate of extractCandidateObjects(result)) {
+    const list = Array.isArray(candidate)
+      ? candidate
+      : Array.isArray(candidate?.addresses)
+        ? candidate.addresses
+        : Array.isArray(candidate?.data?.addresses)
+          ? candidate.data.addresses
+          : null;
+    if (!list) continue;
+    const normalized = list
+      .filter((entry) => isPlainObject(entry))
+      .map((entry) => {
+        const rawId = entry.addressId ?? entry.address_id ?? entry.id;
+        return typeof rawId === 'string' && rawId.trim()
+          ? { ...entry, addressId: rawId.trim() }
+          : null;
+      })
+      .filter(Boolean);
+    if (normalized.length) return normalized;
+  }
+  return [];
+}
+
+function extractLiveOrderIds(server, result) {
+  const warning = 'Live MCP response did not include an order ID — verify in the Swiggy app.';
+  const candidates = extractCandidateObjects(result);
+
+  if (server === 'food') {
+    for (const obj of candidates) {
+      if (Array.isArray(obj?.orderIds) && obj.orderIds.length) {
+        const ids = obj.orderIds.map((id) => String(id).trim()).filter(Boolean);
+        if (ids.length) return { orderIds: ids, warning: null };
+      }
+      if (Array.isArray(obj?.orders) && obj.orders.length) {
+        const ids = obj.orders
+          .map((o) => o?.orderId ?? o?.order_id ?? o?.id)
+          .filter((id) => id !== undefined && id !== null && String(id).trim())
+          .map((id) => String(id).trim());
+        if (ids.length) return { orderIds: ids, warning: null };
+      }
+      const single = obj?.orderId ?? obj?.order_id ?? obj?.data?.orderId ?? obj?.data?.order_id;
+      if (single !== undefined && single !== null && String(single).trim()) {
+        return { orderIds: [String(single).trim()], warning: null };
+      }
+    }
+    return { orderIds: null, warning };
+  }
+
+  for (const obj of candidates) {
+    const single = obj?.orderId ?? obj?.order_id ?? obj?.data?.orderId ?? obj?.data?.order_id;
+    if (single !== undefined && single !== null && String(single).trim()) {
+      return { orderId: String(single).trim(), warning: null };
+    }
+    if (Array.isArray(obj?.orderIds) && obj.orderIds.length) {
+      const first = String(obj.orderIds[0]).trim();
+      if (first) return { orderId: first, warning: null };
+    }
+  }
+  return { orderId: null, warning };
+}
+
+function buildLiveHeaders(server) {
   const sess = sessions[server];
-  const endpoint = MCP_ENDPOINTS[server];
   const headers = {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',
     Authorization: `Bearer ${sess.accessToken}`,
   };
   if (sess.mcpSessionId) headers['Mcp-Session-Id'] = sess.mcpSessionId;
+  return headers;
+}
 
-  const payload = { jsonrpc: '2.0', id: crypto.randomUUID(), method, params };
+async function sendInitializedNotification(server) {
+  const sess = sessions[server];
+  const res = await fetch(MCP_ENDPOINTS[server], {
+    method: 'POST',
+    headers: buildLiveHeaders(server),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+  });
+  if (res.status === 401) {
+    clearAuthSession(server);
+    throw new Error(`MCP ${server} HTTP 401: Unauthorized (session cleared).`);
+  }
+  if (res.status === 404 && sess.mcpSessionId) {
+    sess.mcpSessionId = null;
+    sess.initialized = false;
+    throw new Error(`MCP ${server} session expired during initialization.`);
+  }
+  if (!res.ok) {
+    throw new Error(
+      `MCP ${server} notifications/initialized HTTP ${res.status}: ${sanitizeText(await res.text())}`,
+    );
+  }
+  const sid = res.headers.get('mcp-session-id');
+  if (sid) sess.mcpSessionId = sid;
+}
+
+async function liveJsonRpcCall(server, method, params, { allowRetry = true } = {}) {
+  assertServer(server);
+  const sess = sessions[server];
+  const endpoint = MCP_ENDPOINTS[server];
+  const requestId = crypto.randomUUID();
+  const payload = { jsonrpc: '2.0', id: requestId, method, params };
+  const hadSession = Boolean(sess.mcpSessionId);
+
   const res = await fetch(endpoint, {
     method: 'POST',
-    headers,
+    headers: buildLiveHeaders(server),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     body: JSON.stringify(payload),
   });
+
+  if (res.status === 401) {
+    clearAuthSession(server);
+    throw new Error(`MCP ${server} HTTP 401: Unauthorized (session cleared).`);
+  }
+
+  if (res.status === 404 && method !== 'initialize' && hadSession && allowRetry) {
+    sess.mcpSessionId = null;
+    sess.initialized = false;
+    await ensureLiveSession(server);
+    return liveJsonRpcCall(server, method, params, { allowRetry: false });
+  }
+
+  if (!res.ok) {
+    throw new Error(`MCP ${server} HTTP ${res.status}: ${sanitizeText(await res.text())}`);
+  }
+
   const sid = res.headers.get('mcp-session-id');
   if (sid) sess.mcpSessionId = sid;
 
-  if (!res.ok) {
-    throw new Error(`MCP ${server} HTTP ${res.status}: ${await res.text()}`);
+  const parsed = await parseStreamableResponse(res, requestId);
+  if (parsed === null) {
+    throw new Error(`MCP ${server} response did not contain a matching JSON-RPC message.`);
   }
-  const parsed = parseStreamableResponse(await res.text(), res.headers.get('content-type'));
-  if (parsed?.error) throw new Error(parsed.error.message || JSON.stringify(parsed.error));
+  if (parsed?.error) {
+    throw new Error(sanitizeText(parsed.error.message || JSON.stringify(parsed.error)));
+  }
   return parsed?.result ?? parsed;
 }
 
 async function ensureLiveSession(server) {
-  if (sessions[server].mcpSessionId) return;
-  await liveJsonRpcCall(server, 'initialize', {
-    protocolVersion: '2025-03-26',
-    capabilities: {},
-    clientInfo: { name: 'swiggy-campus-concierge', version: '1.0.0' },
-  });
+  assertServer(server);
+  if (sessions[server].initialized) return;
+  await liveJsonRpcCall(
+    server,
+    'initialize',
+    {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'swiggy-campus-concierge', version: '1.0.0' },
+    },
+    { allowRetry: false },
+  );
+  sessions[server].initialized = true;
+  await sendInitializedNotification(server);
 }
 
 // Simulated handlers follow real Swiggy MCP tool names so trace logs match live wire schemas.
 function simulateTool(server, tool, args = {}) {
+  assertServer(server);
   if (server === 'food') {
     switch (tool) {
       case 'get_addresses':
@@ -220,7 +626,10 @@ function simulateTool(server, tool, args = {}) {
         };
       }
       case 'get_restaurant_menu': {
-        const r = FOOD_RESTAURANTS.find((x) => x.restaurantId === args.restaurantId) || FOOD_RESTAURANTS[0];
+        const r = FOOD_RESTAURANTS.find((x) => x.restaurantId === args.restaurantId);
+        if (!r) {
+          throw httpError(`Unknown restaurantId: ${String(args.restaurantId ?? '')}`, 404);
+        }
         return {
           restaurantId: r.restaurantId,
           name: r.name,
@@ -228,7 +637,6 @@ function simulateTool(server, tool, args = {}) {
         };
       }
       case 'update_food_cart':
-      case 'get_food_cart':
         return {
           status: 'STAGED',
           restaurantSplitCount: args.restaurants?.length || 1,
@@ -246,7 +654,7 @@ function simulateTool(server, tool, args = {}) {
         const orderIds = (args.restaurants || []).map(
           (_, i) => `SWG-FD-${Date.now().toString().slice(-6)}-${i + 1}`,
         );
-        return { status: 'ORDER_CONFIRMED', orderIds, scheduledSlot: args.scheduledSlot };
+        return { status: 'SIMULATED_CONFIRMED', orderIds, scheduledSlot: args.scheduledSlot };
       }
       default:
         return { ok: true, tool, args };
@@ -257,22 +665,40 @@ function simulateTool(server, tool, args = {}) {
   switch (tool) {
     case 'get_addresses':
       return { addresses: CAMPUS_ADDRESSES };
-    case 'search_products':
+    case 'search_products': {
+      const rawQuery = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+      const tokens = rawQuery
+        ? rawQuery
+            .replace(/[^a-z0-9\s]/g, ' ')
+            .split(/\s+/)
+            .filter((t) => t.length >= 2)
+        : [];
+      const matched = tokens.length
+        ? INSTAMART_SKUS.filter((s) => {
+            const haystack = `${s.name} ${s.category}`.toLowerCase();
+            return haystack.includes(rawQuery) || tokens.some((t) => haystack.includes(t));
+          })
+        : INSTAMART_SKUS;
       return {
         addressId: args.addressId,
         storeId: INSTAMART_DARK_STORE.storeId,
         query: args.query || 'water bottles juice snacks plates cups cutlery',
-        products: INSTAMART_SKUS.map((s) => ({
+        products: matched.map((s) => ({
           spinId: s.spinId,
           skuId: s.skuId,
           name: s.name,
+          category: s.category,
           price: s.price,
           packSize: s.packSize,
+          stock: s.stock,
           inStock: s.stock > 0,
+          gstRate: s.gstRate,
+          hsn: s.hsn,
+          allergens: s.allergens,
         })),
       };
+    }
     case 'update_cart':
-    case 'get_cart':
       return {
         status: 'STAGED',
         storeId: INSTAMART_DARK_STORE.storeId,
@@ -282,7 +708,7 @@ function simulateTool(server, tool, args = {}) {
       };
     case 'checkout':
       return {
-        status: 'ORDER_CONFIRMED',
+        status: 'SIMULATED_CONFIRMED',
         orderId: `SWG-IM-${Date.now().toString().slice(-6)}`,
         scheduledSlot: args.scheduledSlot,
       };
@@ -291,10 +717,18 @@ function simulateTool(server, tool, args = {}) {
   }
 }
 
-export async function callMcpTool(server, tool, args, trace) {
+export async function callMcpTool(server, tool, args = {}, trace = []) {
+  assertServer(server);
   const started = Date.now();
-  const isLive = Boolean(sessions[server]?.accessToken);
+  const isLive = Boolean(sessions[server].accessToken);
   const endpoint = MCP_ENDPOINTS[server];
+  const safeArgs = isPlainObject(args) ? args : {};
+  let liveArgs = safeArgs;
+  if (server === 'food' && tool === 'search_restaurants' && Object.hasOwn(safeArgs, 'tier')) {
+    const { tier: _tier, ...withoutTier } = safeArgs;
+    liveArgs = withoutTier;
+  }
+
   let mode = isLive ? 'live' : 'simulated';
   let result;
   let error = null;
@@ -302,25 +736,56 @@ export async function callMcpTool(server, tool, args, trace) {
   if (isLive) {
     try {
       await ensureLiveSession(server);
-      result = await liveJsonRpcCall(server, 'tools/call', { name: tool, arguments: args });
+      const rawResult = await liveJsonRpcCall(server, 'tools/call', {
+        name: tool,
+        arguments: liveArgs,
+      });
+      if (rawResult?.isError === true) {
+        const msg = extractMcpText(rawResult) || `MCP tool ${tool} returned isError=true.`;
+        throw new Error(sanitizeText(msg));
+      }
+      if (tool === 'place_food_order' || tool === 'checkout') {
+        const extracted = extractLiveOrderIds(server, rawResult);
+        result = {
+          ...(isPlainObject(rawResult) ? rawResult : { raw: rawResult }),
+          ...(server === 'food' ? { orderIds: extracted.orderIds } : { orderId: extracted.orderId }),
+          mode: 'live',
+          ...(extracted.warning ? { orderIdWarning: extracted.warning } : {}),
+        };
+      } else {
+        result = rawResult;
+      }
     } catch (err) {
       // Surface live failure transparently and degrade to simulation for the demo.
-      error = err.message;
+      error = sanitizeText(err?.message || 'Live MCP call failed.');
       mode = 'simulated-fallback';
-      result = simulateTool(server, tool, args);
+      const simResult = simulateTool(server, tool, safeArgs);
+      result =
+        tool === 'place_food_order' || tool === 'checkout'
+          ? {
+              ...simResult,
+              mode: 'simulated-fallback',
+              status: 'SIMULATED_FALLBACK',
+              fallbackError: error,
+            }
+          : simResult;
     }
   } else {
-    result = simulateTool(server, tool, args);
+    result = simulateTool(server, tool, safeArgs);
   }
 
   trace.push({
-    id: `${server}-${trace.length + 1}`,
+    id: crypto.randomUUID(),
     server,
     endpoint: endpoint.replace('https://', ''),
     mode,
     method: 'tools/call',
     tool,
-    request: { jsonrpc: '2.0', method: 'tools/call', params: { name: tool, arguments: args } },
+    request: {
+      jsonrpc: '2.0',
+      method: 'tools/call',
+      params: { name: tool, arguments: isLive ? liveArgs : safeArgs },
+    },
     response: error ? { fallbackError: error, result } : result,
     durationMs: Math.max(8, Date.now() - started),
     timestamp: new Date().toISOString(),
