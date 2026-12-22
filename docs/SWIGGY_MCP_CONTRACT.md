@@ -64,7 +64,7 @@ Swiggy MCP uses **per-user OAuth 2.1 (phone + OTP)** — **not** a static develo
 
 - **Endpoint:** `POST https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`
 - **Auth header:** `x-goog-api-key: ${GEMINI_API_KEY}` (never put in query string logs or client bundle)
-- **Default `GEMINI_MODEL`:** `gemini-2.5-flash` (overridable via `.env`; verify model availability on your key once connected)
+- **Default `GEMINI_MODEL`:** `gemini-3.5-flash-lite` (overridable via `.env`; verify model availability on your key once connected)
 - **Declared `functionDeclarations` (4 tools):**
   1. `swiggy_food_search({ addressId, query, tier? })` → proxies to Food MCP `search_restaurants`
   2. `swiggy_im_search({ addressId, query })` → proxies to Instamart MCP `search_products`

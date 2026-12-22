@@ -77,7 +77,7 @@ Verbatim contract from [`.env.example`](./.env.example). Never commit `.env`.
 | Variable | Required? | Default | Purpose |
 | :--- | :--- | :--- | :--- |
 | `GEMINI_API_KEY` | Optional (needed for live AI tool-calling) | *(empty)* | Google AI Studio key sent via `x-goog-api-key` header |
-| `GEMINI_MODEL` | Optional | `gemini-2.5-flash` | Gemini model ID for `generateContent` REST endpoint |
+| `GEMINI_MODEL` | Optional | `gemini-3.5-flash-lite` | Gemini model ID for `generateContent` REST endpoint |
 | `PORT` | Optional | `3001` | Express HTTP port |
 | `APP_BASE_URL` | Optional | `http://localhost:5173` | Frontend URL used for OAuth callback redirects |
 | `SWIGGY_FOOD_ACCESS_TOKEN` | Optional | *(empty)* | Pre-issued Bearer JWT for `https://mcp.swiggy.com/food` |

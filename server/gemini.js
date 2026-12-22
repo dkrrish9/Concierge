@@ -1,7 +1,7 @@
 import { computePlan, parsePromptFallback } from './planner.js';
 import { callMcpTool } from './mcp.js';
 
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 
 export function getGeminiStatus() {
   return {
