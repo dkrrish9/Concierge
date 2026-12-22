@@ -409,7 +409,7 @@ export default function App() {
           body: JSON.stringify(normalizedPayload),
           signal: controller.signal,
         },
-        20000,
+        60000,
       );
       if (reqId !== planReqIdRef.current) return false;
 
