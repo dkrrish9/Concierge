@@ -9,22 +9,22 @@ const FILTERS = [
 ];
 
 const SERVER_TAG = {
-  food: 'bg-[#721936] text-[#ffdce7]',
-  im: 'bg-[#9f390e] text-[#ffe3d4]',
-  gemini: 'bg-[#1f4f82] text-[#d6ebff]',
+  food: 'bg-burgundy-800 text-trace-tag-food-ink',
+  im: 'bg-trace-tag-im-bg text-trace-tag-im-ink',
+  gemini: 'bg-trace-tag-gemini-bg text-trace-tag-gemini-ink',
 };
 
 const SERVER_LABEL = {
   food: 'FOOD',
-  im: 'IM',
+  im: 'INSTAMART',
   gemini: 'GEMINI',
 };
 
 const MODE_BADGE = {
-  live: 'bg-[#155c33] text-[#c8f7d9]',
+  live: 'bg-veg-ink text-trace-live-ink',
   'simulated-fallback': 'bg-warn-bg text-warn-ink',
   fallback: 'bg-warn-bg text-warn-ink',
-  simulated: 'bg-[#4e3440] text-[#ebd5de]',
+  simulated: 'bg-trace-tag-sim-bg text-trace-tag-sim-ink',
 };
 
 const FOCUSABLE_SELECTOR =
@@ -182,7 +182,7 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
         aria-modal="true"
         aria-labelledby="trace-drawer-title"
         tabIndex={-1}
-        className="flex h-full w-[min(620px,96vw)] flex-col bg-[#1c1015] text-[#f6e9ed] shadow-2xl"
+        className="flex h-full w-[min(620px,96vw)] flex-col bg-trace-bg text-trace-ink shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3 border-b border-white/12 px-5 py-4">
@@ -220,7 +220,7 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
                   className={`cursor-pointer rounded-full border px-2.5 py-1 text-[0.73rem] font-semibold transition ${
                     filter === f.id
                       ? 'border-burgundy-700 bg-burgundy-700 text-white'
-                      : 'border-white/20 bg-transparent text-[#e6ced6] hover:bg-white/10'
+                      : 'border-white/20 bg-transparent text-trace-muted hover:bg-white/10'
                   }`}
                   onClick={() => setFilter(f.id)}
                 >
@@ -232,7 +232,7 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
           <button
             type="button"
             disabled={filtered.length === 0}
-            className="cursor-pointer rounded-full border border-white/20 px-2.5 py-1 text-[0.72rem] font-semibold text-[#e6ced6] transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-45"
+            className="cursor-pointer rounded-full border border-white/20 px-2.5 py-1 text-[0.72rem] font-semibold text-trace-muted transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-45"
             onClick={toggleAll}
           >
             {allExpanded ? 'Collapse All' : 'Expand All'}
@@ -241,7 +241,7 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
 
         <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-4 pt-3.5 pb-4">
           {filtered.length === 0 ? (
-            <p className="text-[0.84rem] text-[#cbb1ba]">
+            <p className="text-[0.84rem] text-trace-subtle">
               {trace.length === 0
                 ? 'No tool calls recorded yet. Update the plan or approve a cart to inspect Food, Instamart, and Gemini calls.'
                 : `No ${activeFilterLabel} tool calls recorded yet for this plan.`}
@@ -278,7 +278,7 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
                       )}
                       <span
                         className={`rounded-[5px] px-1.5 py-0.5 text-[0.67rem] font-bold uppercase ${
-                          SERVER_TAG[entry.server] || 'bg-[#4e3440] text-[#ebd5de]'
+                          SERVER_TAG[entry.server] || 'bg-trace-tag-sim-bg text-trace-tag-sim-ink'
                         }`}
                       >
                         {SERVER_LABEL[entry.server] || entry.server}
@@ -295,11 +295,11 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
                       </span>
                     </div>
                     <div className="flex shrink-0 flex-col items-end gap-0.5 text-right">
-                      <span className="shrink-0 whitespace-nowrap font-mono text-[0.7rem] text-[#cbb1ba]">
+                      <span className="shrink-0 whitespace-nowrap font-mono text-[0.7rem] text-trace-subtle">
                         {entry.durationMs} ms
                       </span>
                       {formattedTime && (
-                        <span className="whitespace-nowrap font-mono text-[0.64rem] text-[#aa8e98]">
+                        <span className="whitespace-nowrap font-mono text-[0.64rem] text-trace-faint">
                           {formattedTime}
                         </span>
                       )}
@@ -307,11 +307,11 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
                   </button>
                   {isOpen && (
                     <>
-                      <div className="flex justify-end border-t border-white/10 bg-[#12090d] px-3 pt-2">
+                      <div className="flex justify-end border-t border-white/10 bg-trace-code px-3 pt-2">
                         <button
                           type="button"
                           onClick={() => copyEntry(entry, payload)}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-0.5 text-[0.68rem] font-semibold text-[#e6ced6] hover:bg-white/15"
+                          className="inline-flex cursor-pointer items-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-0.5 text-[0.68rem] font-semibold text-trace-muted hover:bg-white/15"
                         >
                           {copiedId === entry.id ? (
                             <Check size={11} aria-hidden="true" />
@@ -324,7 +324,7 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
                       <pre
                         id={panelId}
                         tabIndex={0}
-                        className="m-0 max-h-96 overflow-auto whitespace-pre-wrap break-words bg-[#12090d] px-3 py-2.5 font-mono text-[0.69rem] text-[#f0dbe2]"
+                        className="m-0 max-h-96 overflow-auto whitespace-pre-wrap break-words bg-trace-code px-3 py-2.5 font-mono text-[0.69rem] text-trace-code-ink"
                       >
                         {safeStringify(payload)}
                       </pre>
@@ -336,8 +336,8 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
           )}
         </div>
 
-        <p className="m-0 border-t border-white/8 px-5 py-2.5 text-[0.71rem] text-[#cbb1ba]">
-          Review live <code className="font-mono text-[#e6ced6]">get_addresses</code> output before
+        <p className="m-0 border-t border-white/8 px-5 py-2.5 text-[0.71rem] text-trace-subtle">
+          Review live <code className="font-mono text-trace-muted">get_addresses</code> output before
           sharing screen recordings.
         </p>
       </aside>

@@ -8,7 +8,7 @@ Never misrepresent simulated or roadmap functionality as live production behavio
 
 | Capability | Current Status | Exact Ground Truth |
 | :--- | :--- | :--- |
-| Deterministic split, budget cap, GST & invoice math | **Real (in code)** | Computed in `server/planner.js`; verified by `server/planner.test.js` (5/5 passing) |
+| Deterministic split, budget cap, GST & invoice math | **Real (in code)** | Computed in `server/planner.js`; verified by `server/*.test.js` (34 tests across 5 suites: planner, api, catalog, gemini, mcp) |
 | Dual isolated carts (no combined checkout) | **Real (in code)** | Separate Food & Instamart state, API routes, checkboxes, and buttons |
 | Human-in-the-loop approval gate | **Real (in code)** | Both `/api/cart/*/approve` routes return HTTP `400` unless strict `humanConfirmed === true` (plus `overBudgetConfirmed === true` when `!plan.withinBudget`) |
 | Natural-language prompt parsing | **Real regex fallback** | `parsePromptFallback()` in `server/planner.js`; runs whenever `usePrompt === true && rawInput.prompt` (even when `GEMINI_API_KEY` is set) |
@@ -95,4 +95,3 @@ Defaults: binds `HOST` (`127.0.0.1`), `express.json({ limit: '16kb' })`, `X-Powe
 - **Synthetic GSTINs & pre-Sep 2025 GST slabs:** Invoice GSTINs/FSSAI/invoice numbers in `server/catalog.js` are synthetic placeholders (live Swiggy tax invoices are not fetched yet); Instamart GST slabs remain pre-Sep 2025 GST 2.0 (`CAT-02`) to match Slide 3 totals until a coordinated resync.
 - **Operational bounds:** `trace` is capped at `200` entries (`MAX_TRACE`); `fetch()` timeouts are `10s` for MCP (`3s` on disconnect `DELETE`) and `15s` for Gemini; `pendingPkce` expires after 10 min (max `100` entries) and binds `state` to an `HttpOnly; SameSite=Lax` cookie; DCR `clientId` is bound to `registeredRedirectUri` and re-registers if it changes.
 - **Catalog capacity vs stock:** `maxBoxesPerSlot` is enforced on Food splits (`server/planner.js`); Instamart `stock` is surfaced in simulated search metadata rather than hard-blocked during planning.
-- **Local-only `AGENT.md` (`CFG-05`):** `AGENT.md` is excluded via `.git/info/exclude` (present locally, not tracked in git).

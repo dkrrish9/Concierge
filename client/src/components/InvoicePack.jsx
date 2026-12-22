@@ -107,7 +107,7 @@ function buildInvoices(invoicePack, approvals, serverModes, mcpStatus) {
       stream: 'im',
       streamLabel: 'Instamart MCP · 12–18% GST',
       csvStream: 'Instamart MCP',
-      streamClass: 'text-[#a83c0f]',
+      streamClass: 'text-im-ink',
       taxable: Number(inv.taxableValue ?? inv.taxable ?? 0),
       cgstVal: Number(inv.cgst ?? 0),
       sgstVal: Number(inv.sgst ?? 0),
@@ -251,7 +251,7 @@ export default function InvoicePack({
   const variance = Number(invoicePack.varianceFromBudget ?? 0);
 
   return (
-    <section className="rounded-[14px] border border-rose-border bg-white shadow-xs print:border-[#d8c2ca] print:shadow-none">
+    <section className="rounded-[14px] border border-rose-border bg-white shadow-xs print:border-print-border print:shadow-none">
       <div className="flex flex-wrap items-start justify-between gap-3 border-b border-blush-200 px-5 py-4">
         <div>
           <h2 className="m-0 flex items-center gap-2 text-base font-bold text-burgundy-950">

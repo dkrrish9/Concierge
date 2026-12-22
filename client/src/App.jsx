@@ -1621,7 +1621,10 @@ export default function App() {
                       </div>
 
                       {imStageError && (
-                        <div className="flex items-start justify-between gap-2 rounded-[9px] border border-nonveg-border bg-nonveg-bg px-3 py-2 text-[0.76rem] font-semibold text-nonveg">
+                        <div
+                          role="alert"
+                          className="flex items-start justify-between gap-2 rounded-[9px] border border-nonveg-border bg-nonveg-bg px-3 py-2 text-[0.76rem] font-semibold text-nonveg"
+                        >
                           <span className="flex items-start gap-1.5">
                             <AlertTriangle size={14} aria-hidden="true" className="mt-0.5 shrink-0" />
                             <span>Live Instamart cart staging failed: {imStageError}</span>
@@ -1777,7 +1780,10 @@ export default function App() {
                       </div>
 
                       {foodStageError && (
-                        <div className="flex items-start justify-between gap-2 rounded-[9px] border border-nonveg-border bg-nonveg-bg px-3 py-2 text-[0.76rem] font-semibold text-nonveg">
+                        <div
+                          role="alert"
+                          className="flex items-start justify-between gap-2 rounded-[9px] border border-nonveg-border bg-nonveg-bg px-3 py-2 text-[0.76rem] font-semibold text-nonveg"
+                        >
                           <span className="flex items-start gap-1.5">
                             <AlertTriangle size={14} aria-hidden="true" className="mt-0.5 shrink-0" />
                             <span>Live Food cart staging failed: {foodStageError}</span>

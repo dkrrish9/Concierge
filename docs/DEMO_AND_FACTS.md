@@ -34,7 +34,7 @@ Every prototype number below was generated directly by running `computePlan()` f
 - **Schedule:** Instamart **`11:30 AM`** → Food **`12:15 PM`** → Break **`12:30 PM`**
 - **Totals:** Food **₹23,704** + Instamart **₹11,440** = **₹35,144** (GST **₹2,420**) · **Buffer:** **₹4,856** · **Actual/head:** **₹140.58** (`87.86%`)
 
-## 2. Business Case Numbers (From `AGENT.md` — Illustrative Assumptions Only)
+## 2. Business Case Numbers (Illustrative Assumptions Only)
 
 > Label clearly as **illustrative / assumed planning targets** — never cite as Swiggy internal actuals, audited revenue, or survey findings.
 
