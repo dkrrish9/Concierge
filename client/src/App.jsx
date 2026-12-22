@@ -48,8 +48,22 @@ const DEFAULT_FORM = {
 const PILL_BASE =
   'inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1 text-[0.74rem] font-semibold';
 const PILL_LIVE = `${PILL_BASE} border-veg-border bg-veg-bg text-veg-ink`;
+const PILL_EXPIRING = `${PILL_BASE} border-warn-ink/30 bg-warn-bg text-warn-ink`;
+const PILL_EXPIRED = `${PILL_BASE} border-nonveg-border bg-nonveg-bg text-nonveg`;
 const PILL_SIM = `${PILL_BASE} border-rose-border bg-blush-100 text-burgundy-900`;
 const PILL_NEUTRAL = `${PILL_BASE} border-rose-border bg-white text-ink-muted`;
+
+function formatTokenCountdown(msRemaining) {
+  const totalSec = Math.max(0, Math.floor(msRemaining / 1000));
+  if (totalSec >= 3600) {
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    return `${hrs}h ${String(mins).padStart(2, '0')}m`;
+  }
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
 const INPUT_CLS =
   'min-w-0 w-full rounded-[9px] border border-rose-strong bg-white px-2.5 py-2 text-[0.84rem] outline-hidden focus:border-burgundy-700 focus:ring-3 focus:ring-burgundy-700/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-burgundy-700';
 
@@ -313,6 +327,46 @@ export default function App() {
   const [approving, setApproving] = useState({ im: false, food: false });
   const [approveError, setApproveError] = useState({ im: '', food: '' });
   const [disconnecting, setDisconnecting] = useState({ food: false, im: false });
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const refreshAttemptedRef = useRef(new Set());
+  const expirySyncedRef = useRef(new Set());
+
+  const hasLiveExpiry = ['food', 'im'].some(
+    (srv) => health?.mcp?.[srv]?.mode === 'live' && health?.mcp?.[srv]?.expiresAt,
+  );
+
+  useEffect(() => {
+    if (!hasLiveExpiry) return undefined;
+    setNowMs(Date.now());
+    const id = setInterval(() => {
+      const now = Date.now();
+      setNowMs(now);
+      for (const srv of ['food', 'im']) {
+        const status = health?.mcp?.[srv];
+        if (!status || status.mode !== 'live' || !status.expiresAt) continue;
+        const expMs = Date.parse(status.expiresAt);
+        if (!Number.isFinite(expMs)) continue;
+        const msLeft = expMs - now;
+        const key = `${srv}:${status.expiresAt}`;
+        if (msLeft <= 15_000 && status.canRefresh && !refreshAttemptedRef.current.has(key)) {
+          refreshAttemptedRef.current.add(key);
+          fetchJson(`/api/oauth/${srv}/refresh`, { method: 'POST' }, 10000)
+            .then((json) => {
+              if (json?.mcp) {
+                setHealth((h) => (h ? { ...h, mcp: json.mcp } : h));
+              }
+            })
+            .catch(() => {});
+        } else if (msLeft <= 0 && !expirySyncedRef.current.has(key)) {
+          expirySyncedRef.current.add(key);
+          fetchJson('/api/health', {}, 10000)
+            .then((h) => setHealth(h))
+            .catch(() => {});
+        }
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [hasLiveExpiry, health?.mcp?.food?.expiresAt, health?.mcp?.im?.expiresAt]);
 
   const planReqIdRef = useRef(0);
   const planEpochRef = useRef(0);
@@ -559,11 +613,17 @@ export default function App() {
       const otherServer = server === 'im' ? 'food' : 'im';
       const otherApproved = Boolean(approvalsRef.current[otherServer]?.approved);
 
+      if (json.mcp) {
+        setHealth((h) => (h ? { ...h, mcp: json.mcp } : h));
+      }
       if (json.approvals && restaurantIndex !== null) {
         setApprovals(json.approvals);
         setConfirmed((c) => ({ ...c, food: false }));
       } else {
         setApprovals((prev) => ({ ...prev, [server]: approval }));
+      }
+      if (json.mcp) {
+        setHealth((h) => (h ? { ...h, mcp: json.mcp } : h));
       }
       setTrace((prev) => [...prev, ...(json.trace || [])]);
       setData((prev) => {
@@ -622,6 +682,9 @@ export default function App() {
         { method: 'POST' },
         20000,
       );
+      if (json.mcp) {
+        setHealth((h) => (h ? { ...h, mcp: json.mcp } : h));
+      }
       setTrace((prev) => [...prev, ...(json.trace || [])]);
       if (json.foodCart) {
         setData((prev) => (prev ? { ...prev, foodCart: json.foodCart } : prev));
@@ -795,20 +858,43 @@ export default function App() {
 
             {['food', 'im'].map((srv) => {
               const checking = !health;
-              const isLive = health?.mcp?.[srv]?.mode === 'live';
+              const status = health?.mcp?.[srv];
+              const isLive = status?.mode === 'live';
+              const isExpired = !isLive && Boolean(status?.expired);
+              const expMs = isLive && status?.expiresAt ? Date.parse(status.expiresAt) : NaN;
+              const remainingMs = Number.isFinite(expMs) ? Math.max(0, expMs - nowMs) : null;
+              const isExpiringSoon = remainingMs !== null && remainingMs <= 120_000;
               const label = `${SERVER_LABELS[srv]} MCP`;
+
+              let pillClass = PILL_SIM;
+              let dotClass = 'bg-burgundy-700';
+              let stateText = 'Sim';
+              if (checking) {
+                pillClass = PILL_NEUTRAL;
+                dotClass = 'bg-ink-subtle';
+                stateText = 'Checking...';
+              } else if (isLive) {
+                pillClass = isExpiringSoon ? PILL_EXPIRING : PILL_LIVE;
+                dotClass = isExpiringSoon ? 'bg-warn-ink' : 'bg-veg';
+                stateText = 'Live';
+              } else if (isExpired) {
+                pillClass = PILL_EXPIRED;
+                dotClass = 'bg-nonveg';
+                stateText = 'Expired';
+              }
+
               return (
-                <span
-                  key={srv}
-                  className={checking ? PILL_NEUTRAL : isLive ? PILL_LIVE : PILL_SIM}
-                >
-                  <span
-                    aria-hidden="true"
-                    className={`size-1.75 rounded-full ${
-                      checking ? 'bg-ink-subtle' : isLive ? 'bg-veg' : 'bg-burgundy-700'
-                    }`}
-                  />
-                  {label}: {checking ? 'Checking...' : isLive ? 'Live' : 'Sim'}
+                <span key={srv} className={pillClass}>
+                  <span aria-hidden="true" className={`size-1.75 rounded-full ${dotClass}`} />
+                  {label}: {stateText}
+                  {isLive && remainingMs !== null && (
+                    <span
+                      className="font-mono text-[0.7rem] opacity-85"
+                      title="Swiggy OAuth token time remaining"
+                    >
+                      · {formatTokenCountdown(remainingMs)}
+                    </span>
+                  )}
                   {!checking &&
                     (isLive ? (
                       <button
@@ -819,6 +905,14 @@ export default function App() {
                       >
                         {disconnecting[srv] ? 'Disconnecting...' : 'Disconnect'}
                       </button>
+                    ) : isExpired ? (
+                      <a
+                        className="ml-0.5 border-l border-nonveg-border pl-1.5 text-[0.7rem] font-bold text-nonveg underline underline-offset-2 hover:opacity-80"
+                        href={`/api/oauth/${srv}/start`}
+                        title={`Your Swiggy ${SERVER_LABELS[srv]} OAuth token expired — click to sign in again`}
+                      >
+                        Reconnect
+                      </a>
                     ) : (
                       <a
                         className="ml-0.5 border-l border-rose-border pl-1.5 text-[0.7rem] font-bold text-burgundy-800 underline underline-offset-2 hover:text-burgundy-950"

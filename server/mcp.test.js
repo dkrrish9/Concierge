@@ -412,25 +412,31 @@ test('live MCP session lifecycle, 404 retry, multi-line SSE, tier stripping, isE
   assert.equal(failOrder.status, 'SIMULATED_FALLBACK');
   assert.ok(failOrder.fallbackError.length <= 200);
 
-  // HTTP 401 clears token and reverts getMcpStatus().food.mode to 'simulated'
+  // HTTP 401 clears token, marks expired: true, and reverts getMcpStatus().food.mode to 'simulated'
   globalThis.fetch = async () => new Response('unauthorized', { status: 401 });
   const unauthTrace = [];
   await mcp.callMcpTool('food', 'get_addresses', {}, unauthTrace);
   assert.equal(unauthTrace[0].mode, 'simulated-fallback');
   assert.equal(mcp.getMcpStatus().food.mode, 'simulated');
   assert.equal(mcp.getMcpStatus().food.connected, false);
+  assert.equal(mcp.getMcpStatus().food.expired, true);
 });
 
-test('disconnectMcp clears pendingPkce and sends best-effort DELETE for active session', async () => {
+test('disconnectMcp clears pendingPkce, sets expired=false, and sends best-effort DELETE + /auth/logout', async () => {
   await connectServerViaStubOAuth('im');
 
   const deleteHeaders = [];
+  const logoutCalls = [];
   globalThis.fetch = async (url, init = {}) => {
     const u = String(url);
     if (u.endsWith('/.well-known/oauth-authorization-server')) return jsonResponse(discoveryBody());
     if (u.endsWith('/auth/register')) return jsonResponse({ client_id: 'cid-im-del' });
     if (init.method === 'DELETE') {
       deleteHeaders.push(init.headers);
+      return new Response(null, { status: 204 });
+    }
+    if (u === 'https://mcp.swiggy.com/auth/logout') {
+      logoutCalls.push({ headers: init.headers, body: init.body });
       return new Response(null, { status: 204 });
     }
     const body = JSON.parse(init.body);
@@ -450,15 +456,220 @@ test('disconnectMcp clears pendingPkce and sends best-effort DELETE for active s
   const pending = await mcp.startOAuthFlow('im', 'http://127.0.0.1:3001/api/oauth/im/callback');
 
   mcp.disconnectMcp('im');
-  assert.equal(mcp.getMcpStatus().im.mode, 'simulated');
+  const st = mcp.getMcpStatus().im;
+  assert.equal(st.mode, 'simulated');
+  assert.equal(st.expired, false);
+  assert.equal(st.expiresAt, null);
   assert.equal(deleteHeaders.length, 1);
   assert.equal(deleteHeaders[0]['Mcp-Session-Id'], 'im-sess-99');
   assert.equal(deleteHeaders[0].Authorization, 'Bearer tok-im-live');
+  assert.equal(logoutCalls.length, 1);
+  assert.equal(logoutCalls[0].headers.Authorization, 'Bearer tok-im-live');
 
   await assert.rejects(
     () => mcp.completeOAuthFlow('im', 'code', pending.state, pending.state),
     (err) => err.status === 400,
   );
+});
+
+function makeFakeJwt(payload) {
+  const hdr = base64Url(Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));
+  const body = base64Url(Buffer.from(JSON.stringify(payload)));
+  return `${hdr}.${body}.sig`;
+}
+
+test('OAuth token expiry tracking: JWT exp, expires_in, automatic expiry on getMcpStatus/isServerLive, and no secret leaks', async () => {
+  const nowBase = 1_800_000_000_000;
+  Date.now = () => nowBase;
+
+  const jwtExpSec = Math.floor(nowBase / 1000) + 120;
+  const jwt = makeFakeJwt({ sub: 'u1', exp: jwtExpSec });
+  assert.equal(mcp.decodeJwtExpiryMs(jwt), jwtExpSec * 1000);
+  assert.equal(mcp.decodeJwtExpiryMs('not-a-jwt'), null);
+
+  // 1) JWT exp takes precedence
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith('/.well-known/oauth-authorization-server')) return jsonResponse(discoveryBody());
+    if (u.endsWith('/auth/register')) return jsonResponse({ client_id: 'cid-exp-1' });
+    if (u.endsWith('/auth/token')) return jsonResponse({ access_token: jwt, expires_in: 9999 });
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+  const f1 = await mcp.startOAuthFlow('food', 'http://127.0.0.1:3001/api/oauth/food/callback');
+  await mcp.completeOAuthFlow('food', 'c1', f1.state, f1.state);
+
+  const st1 = mcp.getMcpStatus().food;
+  assert.equal(st1.mode, 'live');
+  assert.equal(st1.expiresAt, new Date(jwtExpSec * 1000).toISOString());
+  assert.equal(st1.expiresInSeconds, 120);
+  assert.equal(st1.expired, false);
+  assert.equal(st1.canRefresh, false);
+  assert.equal('accessToken' in st1, false);
+  assert.equal('refreshToken' in st1, false);
+  assert.equal('tokenEndpoint' in st1, false);
+  assert.equal('clientId' in st1, false);
+
+  // Advance past expiry without refresh_token -> auto-expires
+  Date.now = () => jwtExpSec * 1000 + 1000;
+  assert.equal(mcp.isServerLive('food'), false);
+  const stExpired = mcp.getMcpStatus().food;
+  assert.equal(stExpired.mode, 'simulated');
+  assert.equal(stExpired.connected, false);
+  assert.equal(stExpired.expired, true);
+  assert.equal(stExpired.expiresAt, null);
+
+  // 2) Fallback to expires_in when token is opaque (non-JWT)
+  Date.now = () => nowBase;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith('/.well-known/oauth-authorization-server')) return jsonResponse(discoveryBody());
+    if (u.endsWith('/auth/register')) return jsonResponse({ client_id: 'cid-exp-2' });
+    if (u.endsWith('/auth/token')) return jsonResponse({ access_token: 'opaque-tok', expires_in: 600 });
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+  const f2 = await mcp.startOAuthFlow('im', 'http://127.0.0.1:3001/api/oauth/im/callback');
+  await mcp.completeOAuthFlow('im', 'c2', f2.state, f2.state);
+
+  const st2 = mcp.getMcpStatus().im;
+  assert.equal(st2.mode, 'live');
+  assert.equal(st2.expiresAt, new Date(nowBase + 600_000).toISOString());
+  assert.equal(st2.expiresInSeconds, 600);
+});
+
+test('OAuth refresh_token rotation on HTTP 401, JSON-RPC -32001, proactive expiry, single-flight coalescing, and expiry fallback on failed refresh', async () => {
+  const nowBase = 1_800_000_000_000;
+  Date.now = () => nowBase;
+
+  let dcrBody = null;
+  let refreshCalls = 0;
+  let refreshTokensSeen = [];
+  let tokenNum = 0;
+  let forceAuthMode = '401'; // '401' | '-32001' | 'ok'
+  let failRefresh = false;
+
+  const makeTokenPair = (ttlSec) => {
+    tokenNum += 1;
+    return {
+      access_token: makeFakeJwt({ n: tokenNum, exp: Math.floor(Date.now() / 1000) + ttlSec }),
+      refresh_token: `rt-${tokenNum}`,
+    };
+  };
+
+  let releaseRefresh = null;
+  let refreshGate = null;
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith('/.well-known/oauth-authorization-server')) return jsonResponse(discoveryBody());
+    if (u.endsWith('/auth/register')) {
+      dcrBody = JSON.parse(init.body);
+      return jsonResponse({ client_id: 'cid-ref' });
+    }
+    if (u.endsWith('/auth/token')) {
+      const params = new URLSearchParams(init.body.toString());
+      if (params.get('grant_type') === 'authorization_code') {
+        return jsonResponse(makeTokenPair(300));
+      }
+      if (params.get('grant_type') === 'refresh_token') {
+        refreshCalls += 1;
+        refreshTokensSeen.push(params.get('refresh_token'));
+        if (refreshGate) await refreshGate;
+        if (failRefresh) {
+          return jsonResponse({ error: 'invalid_grant' }, { status: 400 });
+        }
+        return jsonResponse(makeTokenPair(300));
+      }
+    }
+    if (init.method === 'DELETE' || u.endsWith('/auth/logout')) {
+      return new Response(null, { status: 204 });
+    }
+    const body = JSON.parse(init.body);
+    if (body.method === 'initialize') {
+      return jsonResponse(
+        { jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26' } },
+        { headers: { 'mcp-session-id': `sess-${tokenNum}` } },
+      );
+    }
+    if (body.method === 'notifications/initialized') {
+      return new Response(null, { status: 202 });
+    }
+    if (forceAuthMode === '401') {
+      forceAuthMode = 'ok';
+      return new Response('expired', { status: 401 });
+    }
+    if (forceAuthMode === '-32001') {
+      forceAuthMode = 'ok';
+      return jsonResponse({
+        jsonrpc: '2.0',
+        id: body.id,
+        error: { code: -32001, message: 'Token expired' },
+      });
+    }
+    return jsonResponse({
+      jsonrpc: '2.0',
+      id: body.id,
+      result: { addresses: [{ id: 'live_after_refresh', addressLine: 'Campus' }] },
+    });
+  };
+
+  // Connect & verify DCR requested refresh_token grant (unique redirectUri forces fresh DCR)
+  const started = await mcp.startOAuthFlow('food', 'http://127.0.0.1:3099/api/oauth/food/callback');
+  assert.deepEqual(dcrBody.grant_types, ['authorization_code', 'refresh_token']);
+  await mcp.completeOAuthFlow('food', 'code-ref', started.state, started.state);
+  assert.equal(mcp.getMcpStatus().food.canRefresh, true);
+
+  // 1) HTTP 401 triggers refresh_token rotation + retry
+  const t1 = [];
+  const r1 = await mcp.callMcpTool('food', 'get_addresses', {}, t1);
+  assert.equal(refreshCalls, 1);
+  assert.equal(refreshTokensSeen[0], 'rt-1');
+  assert.equal(t1[0].mode, 'live');
+  assert.equal(r1.addresses[0].id, 'live_after_refresh');
+
+  // 2) JSON-RPC -32001 triggers refresh_token rotation + retry
+  forceAuthMode = '-32001';
+  const t2 = [];
+  const r2 = await mcp.callMcpTool('food', 'get_addresses', {}, t2);
+  assert.equal(refreshCalls, 2);
+  assert.equal(refreshTokensSeen[1], 'rt-2');
+  assert.equal(t2[0].mode, 'live');
+  assert.equal(r2.addresses[0].id, 'live_after_refresh');
+
+  // 3) Proactive refresh triggers when within 10s of expiry
+  Date.now = () => nowBase + 295_000;
+  const t3 = [];
+  const r3 = await mcp.callMcpTool('food', 'get_addresses', {}, t3);
+  assert.equal(refreshCalls, 3);
+  assert.equal(refreshTokensSeen[2], 'rt-3');
+  assert.equal(t3[0].mode, 'live');
+  assert.equal(r3.addresses[0].id, 'live_after_refresh');
+
+  // 4) Single-flight coalescing across concurrent refreshAccessToken calls
+  refreshGate = new Promise((resolve) => {
+    releaseRefresh = resolve;
+  });
+  const pA = mcp.refreshAccessToken('food');
+  const pB = mcp.refreshAccessToken('food');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  releaseRefresh();
+  const [okA, okB] = await Promise.all([pA, pB]);
+  refreshGate = null;
+  assert.equal(okA, true);
+  assert.equal(okB, true);
+  assert.equal(refreshCalls, 4);
+
+  // 5) Failed refresh clears session, marks expired: true, and degrades call cleanly
+  failRefresh = true;
+  forceAuthMode = '401';
+  const tFail = [];
+  await mcp.callMcpTool('food', 'get_addresses', {}, tFail);
+  assert.equal(refreshCalls, 5);
+  assert.equal(tFail[0].mode, 'simulated-fallback');
+  const stFail = mcp.getMcpStatus().food;
+  assert.equal(stFail.mode, 'simulated');
+  assert.equal(stFail.connected, false);
+  assert.equal(stFail.expired, true);
+  assert.equal(stFail.canRefresh, false);
 });
 
 test('extractAddresses normalizes nested MCP text JSON payloads', () => {

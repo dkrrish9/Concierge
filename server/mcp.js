@@ -21,10 +21,46 @@ function readEnvToken(name) {
 const initialFoodToken = readEnvToken('SWIGGY_FOOD_ACCESS_TOKEN');
 const initialImToken = readEnvToken('SWIGGY_IM_ACCESS_TOKEN');
 
+export function decodeJwtExpiryMs(token) {
+  if (typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    if (typeof payload?.exp === 'number' && Number.isFinite(payload.exp) && payload.exp > 0) {
+      return Math.round(payload.exp * 1000);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function computeTokenExpiresAt(tokens, now = Date.now()) {
+  const jwtExp = decodeJwtExpiryMs(tokens?.access_token);
+  if (jwtExp !== null) return jwtExp;
+  const expiresIn = tokens?.expires_in;
+  if (expiresIn !== undefined && expiresIn !== null && expiresIn !== '') {
+    const secs = Number(expiresIn);
+    if (Number.isFinite(secs) && secs > 0) {
+      return now + Math.round(secs * 1000);
+    }
+  }
+  return null;
+}
+
+function isTokenExpired(sess, now = Date.now()) {
+  return Boolean(sess?.expiresAt && now >= sess.expiresAt);
+}
+
 // Separate per-server session storage — matches Swiggy's isolated Food vs Instamart logins.
 const sessions = {
   food: {
     accessToken: initialFoodToken,
+    refreshToken: null,
+    tokenEndpoint: null,
+    expiresAt: initialFoodToken ? decodeJwtExpiryMs(initialFoodToken) : null,
+    expired: false,
     mcpSessionId: null,
     initialized: false,
     clientId: null,
@@ -33,6 +69,10 @@ const sessions = {
   },
   im: {
     accessToken: initialImToken,
+    refreshToken: null,
+    tokenEndpoint: null,
+    expiresAt: initialImToken ? decodeJwtExpiryMs(initialImToken) : null,
+    expired: false,
     mcpSessionId: null,
     initialized: false,
     clientId: null,
@@ -43,6 +83,7 @@ const sessions = {
 
 const pendingPkce = new Map();
 const dcrInFlight = new Map();
+const refreshInFlight = new Map();
 const IS_TEST_ENV =
   process.execArgv.includes('--test') || Boolean(process.env.NODE_TEST_CONTEXT);
 const MIN_LIVE_CALL_GAP_MS = IS_TEST_ENV ? 0 : 550;
@@ -72,7 +113,13 @@ function enqueueLiveRequest(fn) {
 }
 
 export function isServerLive(server) {
-  return Boolean(sessions[server]?.accessToken);
+  const sess = sessions[server];
+  if (!sess?.accessToken) return false;
+  if (isTokenExpired(sess) && !sess.refreshToken) {
+    clearAuthSession(server, { markExpired: true });
+    return false;
+  }
+  return true;
 }
 
 export function getCachedLiveSearch(key) {
@@ -148,9 +195,13 @@ export function assertServer(server) {
   }
 }
 
-function clearAuthSession(server) {
+function clearAuthSession(server, { markExpired = false } = {}) {
   const sess = sessions[server];
   sess.accessToken = null;
+  sess.refreshToken = null;
+  sess.tokenEndpoint = null;
+  sess.expiresAt = null;
+  sess.expired = Boolean(markExpired);
   sess.mcpSessionId = null;
   sess.initialized = false;
   sess.connectedAt = null;
@@ -201,20 +252,28 @@ function assertRedirectUri(redirectUri) {
   return parsed.toString();
 }
 
-export function getMcpStatus() {
+function formatServerStatus(server, now = Date.now()) {
+  const sess = sessions[server];
+  if (sess.accessToken && isTokenExpired(sess, now) && !sess.refreshToken) {
+    clearAuthSession(server, { markExpired: true });
+  }
   return {
-    food: {
-      endpoint: MCP_ENDPOINTS.food,
-      mode: sessions.food.accessToken ? 'live' : 'simulated',
-      connected: Boolean(sessions.food.accessToken),
-      connectedAt: sessions.food.connectedAt,
-    },
-    im: {
-      endpoint: MCP_ENDPOINTS.im,
-      mode: sessions.im.accessToken ? 'live' : 'simulated',
-      connected: Boolean(sessions.im.accessToken),
-      connectedAt: sessions.im.connectedAt,
-    },
+    endpoint: MCP_ENDPOINTS[server],
+    mode: sess.accessToken ? 'live' : 'simulated',
+    connected: Boolean(sess.accessToken),
+    connectedAt: sess.connectedAt,
+    expiresAt: sess.expiresAt ? new Date(sess.expiresAt).toISOString() : null,
+    expiresInSeconds: sess.expiresAt ? Math.max(0, Math.floor((sess.expiresAt - now) / 1000)) : null,
+    expired: Boolean(sess.expired),
+    canRefresh: Boolean(sess.refreshToken),
+  };
+}
+
+export function getMcpStatus() {
+  const now = Date.now();
+  return {
+    food: formatServerStatus('food', now),
+    im: formatServerStatus('im', now),
   };
 }
 
@@ -226,9 +285,11 @@ export function disconnectMcp(server) {
 
   const prev = sessions[server];
   const prevToken = prev.accessToken;
+  const prevRefresh = prev.refreshToken;
   const prevSessionId = prev.mcpSessionId;
+  const prevClientId = prev.clientId;
 
-  clearAuthSession(server);
+  clearAuthSession(server, { markExpired: false });
 
   // Best-effort MCP Streamable HTTP session termination without blocking local disconnect.
   if (prevToken && prevSessionId) {
@@ -238,6 +299,22 @@ export function disconnectMcp(server) {
         Authorization: `Bearer ${prevToken}`,
         'Mcp-Session-Id': prevSessionId,
       },
+      signal: AbortSignal.timeout(DISCONNECT_TIMEOUT_MS),
+    }).catch(() => {});
+  }
+
+  // Best-effort OAuth token revocation via Swiggy /auth/logout without blocking local disconnect.
+  if (prevToken) {
+    fetch(`${OAUTH_ORIGIN}/auth/logout`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${prevToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        ...(prevRefresh ? { refresh_token: prevRefresh } : {}),
+        ...(prevClientId ? { client_id: prevClientId } : {}),
+      }),
       signal: AbortSignal.timeout(DISCONNECT_TIMEOUT_MS),
     }).catch(() => {});
   }
@@ -315,7 +392,7 @@ async function ensureClientId(server, registrationEndpoint, redirectUri) {
       body: JSON.stringify({
         client_name: `Swiggy Campus Concierge (${server.toUpperCase()})`,
         redirect_uris: [redirectUri],
-        grant_types: ['authorization_code'],
+        grant_types: ['authorization_code', 'refresh_token'],
         response_types: ['code'],
         token_endpoint_auth_method: 'none',
       }),
@@ -428,12 +505,79 @@ export async function completeOAuthFlow(server, code, state, expectedState) {
   }
 
   sessions[server].accessToken = tokens.access_token.trim();
+  sessions[server].refreshToken =
+    typeof tokens.refresh_token === 'string' && tokens.refresh_token.trim()
+      ? tokens.refresh_token.trim()
+      : null;
+  sessions[server].tokenEndpoint = entry.tokenEndpoint;
+  sessions[server].expiresAt = computeTokenExpiresAt(tokens);
+  sessions[server].expired = false;
   sessions[server].connectedAt = new Date().toISOString();
   sessions[server].mcpSessionId = null;
   sessions[server].initialized = false;
   if (!IS_TEST_ENV) {
     await syncLiveAddresses(server).catch(() => {});
   }
+}
+
+export async function refreshAccessToken(server) {
+  assertServer(server);
+  if (refreshInFlight.has(server)) {
+    return refreshInFlight.get(server);
+  }
+  const sess = sessions[server];
+  if (!sess.refreshToken) {
+    return false;
+  }
+
+  const refreshToken = sess.refreshToken;
+  const tokenEndpoint = sess.tokenEndpoint || `${OAUTH_ORIGIN}/auth/token`;
+  const clientId = sess.clientId;
+
+  const promise = (async () => {
+    try {
+      const body = new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+        ...(clientId ? { client_id: clientId } : {}),
+      });
+      const res = await fetch(tokenEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        body,
+      });
+      if (!res.ok) {
+        clearAuthSession(server, { markExpired: true });
+        return false;
+      }
+      const tokens = await res.json();
+      if (typeof tokens?.access_token !== 'string' || !tokens.access_token.trim()) {
+        clearAuthSession(server, { markExpired: true });
+        return false;
+      }
+      sess.accessToken = tokens.access_token.trim();
+      if (typeof tokens.refresh_token === 'string' && tokens.refresh_token.trim()) {
+        sess.refreshToken = tokens.refresh_token.trim();
+      }
+      sess.expiresAt = computeTokenExpiresAt(tokens);
+      sess.expired = false;
+      sess.connectedAt = sess.connectedAt || new Date().toISOString();
+      sess.mcpSessionId = null;
+      sess.initialized = false;
+      return true;
+    } catch {
+      clearAuthSession(server, { markExpired: true });
+      return false;
+    }
+  })().finally(() => {
+    if (refreshInFlight.get(server) === promise) {
+      refreshInFlight.delete(server);
+    }
+  });
+
+  refreshInFlight.set(server, promise);
+  return promise;
 }
 
 function idsMatch(a, b) {
@@ -737,7 +881,7 @@ async function liveJsonRpcCall(
   server,
   method,
   params,
-  { allowRetry = true, skipQueue = false } = {},
+  { allowRetry = true, allowAuthRefresh = true, skipQueue = false } = {},
 ) {
   assertServer(server);
   const execute = async () => {
@@ -746,6 +890,28 @@ async function liveJsonRpcCall(
     const requestId = crypto.randomUUID();
     const payload = { jsonrpc: '2.0', id: requestId, method, params };
     const hadSession = Boolean(sess.mcpSessionId);
+
+    // Proactively refresh if token is within 10s of expiry (or already expired).
+    if (isTokenExpired(sess, Date.now() + 10_000)) {
+      if (allowAuthRefresh && sess.refreshToken) {
+        const refreshed = await refreshAccessToken(server);
+        if (!refreshed) {
+          throw new Error(`MCP ${server} token expired (refresh failed; session cleared).`);
+        }
+        if (method !== 'initialize') {
+          await ensureLiveSession(server, { skipQueue: true });
+        }
+        return liveJsonRpcCall(server, method, params, {
+          allowRetry,
+          allowAuthRefresh: false,
+          skipQueue: true,
+        });
+      }
+      if (isTokenExpired(sess)) {
+        clearAuthSession(server, { markExpired: true });
+        throw new Error(`MCP ${server} token expired (session cleared).`);
+      }
+    }
 
     for (let attempt = 0; attempt < 3; attempt++) {
       const res = await fetch(endpoint, {
@@ -767,7 +933,20 @@ async function liveJsonRpcCall(
       }
 
       if (res.status === 401) {
-        clearAuthSession(server);
+        if (allowAuthRefresh && sess.refreshToken) {
+          const refreshed = await refreshAccessToken(server);
+          if (refreshed) {
+            if (method !== 'initialize') {
+              await ensureLiveSession(server, { skipQueue: true });
+            }
+            return liveJsonRpcCall(server, method, params, {
+              allowRetry,
+              allowAuthRefresh: false,
+              skipQueue: true,
+            });
+          }
+        }
+        clearAuthSession(server, { markExpired: true });
         throw new Error(`MCP ${server} HTTP 401: Unauthorized (session cleared).`);
       }
 
@@ -775,7 +954,11 @@ async function liveJsonRpcCall(
         sess.mcpSessionId = null;
         sess.initialized = false;
         await ensureLiveSession(server, { skipQueue: true });
-        return liveJsonRpcCall(server, method, params, { allowRetry: false, skipQueue: true });
+        return liveJsonRpcCall(server, method, params, {
+          allowRetry: false,
+          allowAuthRefresh,
+          skipQueue: true,
+        });
       }
 
       if (!res.ok) {
@@ -790,6 +973,27 @@ async function liveJsonRpcCall(
         throw new Error(`MCP ${server} response did not contain a matching JSON-RPC message.`);
       }
       if (parsed?.error) {
+        const isAuthRpcErr =
+          parsed.error?.code === -32001 || String(parsed.error?.code) === '-32001';
+        if (isAuthRpcErr) {
+          if (allowAuthRefresh && sess.refreshToken) {
+            const refreshed = await refreshAccessToken(server);
+            if (refreshed) {
+              if (method !== 'initialize') {
+                await ensureLiveSession(server, { skipQueue: true });
+              }
+              return liveJsonRpcCall(server, method, params, {
+                allowRetry,
+                allowAuthRefresh: false,
+                skipQueue: true,
+              });
+            }
+          }
+          clearAuthSession(server, { markExpired: true });
+          throw new Error(
+            `MCP ${server} JSON-RPC -32001: ${sanitizeText(parsed.error.message || 'Unauthorized')} (session cleared).`,
+          );
+        }
         throw new Error(sanitizeText(parsed.error.message || JSON.stringify(parsed.error)));
       }
       return parsed?.result ?? parsed;

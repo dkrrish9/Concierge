@@ -57,7 +57,13 @@ test('GET /api/health returns safe metadata and security headers without x-power
   assert.equal(json.mcp.food.mode, 'simulated');
   assert.equal(json.mcp.im.mode, 'simulated');
   assert.equal('accessToken' in json.mcp.food, false);
+  assert.equal('refreshToken' in json.mcp.food, false);
+  assert.equal('tokenEndpoint' in json.mcp.food, false);
   assert.equal('clientId' in json.mcp.food, false);
+  assert.equal(json.mcp.food.expiresAt, null);
+  assert.equal(json.mcp.food.expiresInSeconds, null);
+  assert.equal(json.mcp.food.expired, false);
+  assert.equal(json.mcp.food.canRefresh, false);
   assert.ok(Array.isArray(json.addresses) && json.addresses.length === 4);
 });
 
@@ -280,8 +286,89 @@ test('OAuth routes block __proto__/invalid servers with 400 JSON without prototy
   assert.match(noCookieCb.headers.get('location') || '', /oauthError=Missing\+OAuth\+state\+cookie/);
   assert.match(noCookieCb.headers.get('set-cookie') || '', /Max-Age=0/);
 
+  // Callback forwards error_description on OAuth error (MCP-08)
+  const errDescCb = await fetch(
+    `${baseUrl}/api/oauth/food/callback?error=access_denied&error_description=User+cancelled+OTP`,
+    { redirect: 'manual' },
+  );
+  assert.equal(errDescCb.status, 302);
+  assert.match(
+    errDescCb.headers.get('location') || '',
+    /oauthError=access_denied%3A\+User\+cancelled\+OTP/,
+  );
+
+  // Refresh endpoint rejects invalid server (400), cross-origin (403), and returns ok:false when disconnected
+  const badRef = await fetch(`${baseUrl}/api/oauth/invalid/refresh`, { method: 'POST' });
+  assert.equal(badRef.status, 400);
+  const crossRef = await fetch(`${baseUrl}/api/oauth/food/refresh`, {
+    method: 'POST',
+    headers: { Origin: 'https://evil.example' },
+  });
+  assert.equal(crossRef.status, 403);
+  const discRef = await fetch(`${baseUrl}/api/oauth/food/refresh`, { method: 'POST' });
+  assert.equal(discRef.status, 200);
+  const discRefJson = await discRef.json();
+  assert.equal(discRefJson.ok, false);
+  assert.equal(discRefJson.mcp.food.mode, 'simulated');
+
   assert.equal(Object.getPrototypeOf({}), Object.prototype);
   assert.equal(({}).accessToken, undefined);
+});
+
+test('POST /api/oauth/:server/refresh rotates refresh_token and updates expiresAt safely', async () => {
+  const REAL_FETCH = globalThis.fetch;
+  const mcp = await import('./mcp.js');
+  const jsonRes = (body, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.startsWith(baseUrl)) return REAL_FETCH(url, init);
+    if (u.endsWith('/auth/logout') || init.method === 'DELETE') {
+      return new Response(null, { status: 204 });
+    }
+    if (u.endsWith('/.well-known/oauth-authorization-server')) {
+      return jsonRes({
+        issuer: 'https://mcp.swiggy.com/auth',
+        authorization_endpoint: 'https://mcp.swiggy.com/auth/authorize',
+        token_endpoint: 'https://mcp.swiggy.com/auth/token',
+        registration_endpoint: 'https://mcp.swiggy.com/auth/register',
+      });
+    }
+    if (u.endsWith('/auth/register')) return jsonRes({ client_id: 'cid-api-ref' });
+    if (u.endsWith('/auth/token')) {
+      const p = new URLSearchParams(init.body.toString());
+      if (p.get('grant_type') === 'authorization_code') {
+        return jsonRes({ access_token: 'api-tok-1', refresh_token: 'api-rt-1', expires_in: 120 });
+      }
+      if (p.get('grant_type') === 'refresh_token') {
+        assert.equal(p.get('refresh_token'), 'api-rt-1');
+        return jsonRes({ access_token: 'api-tok-2', refresh_token: 'api-rt-2', expires_in: 3600 });
+      }
+    }
+    return jsonRes({ error: `unexpected ${u}` }, 500);
+  };
+
+  try {
+    const { state } = await mcp.startOAuthFlow('im', `${baseUrl}/api/oauth/im/callback`);
+    await mcp.completeOAuthFlow('im', 'c-api-ref', state, state);
+
+    const refRes = await fetch(`${baseUrl}/api/oauth/im/refresh`, { method: 'POST' });
+    assert.equal(refRes.status, 200);
+    const refJson = await refRes.json();
+    assert.equal(refJson.ok, true);
+    assert.equal(refJson.mcp.im.mode, 'live');
+    assert.equal(refJson.mcp.im.canRefresh, true);
+    assert.ok(refJson.mcp.im.expiresInSeconds > 3500);
+    assert.equal('accessToken' in refJson.mcp.im, false);
+    assert.equal('refreshToken' in refJson.mcp.im, false);
+  } finally {
+    mcp.disconnectMcp('im');
+    globalThis.fetch = REAL_FETCH;
+  }
 });
 
 test('sequential 2-kitchen Food approval enforces restaurantIndex validation, staging gate, and per-kitchen 409 idempotency', async () => {
