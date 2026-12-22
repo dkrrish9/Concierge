@@ -951,6 +951,45 @@ export default function App() {
           {statusAnnouncement}
         </div>
 
+        {error && (
+          <div
+            role="alert"
+            className="flex items-start justify-between gap-3 rounded-[10px] border border-nonveg-border bg-nonveg-bg px-3.5 py-2.5 text-[0.83rem] font-semibold text-nonveg print:hidden"
+          >
+            <span>{error}</span>
+            <button
+              type="button"
+              aria-label="Dismiss error"
+              className="shrink-0 cursor-pointer rounded p-0.5 text-nonveg hover:bg-nonveg/10"
+              onClick={() => setError('')}
+            >
+              <X size={15} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+        {notice && (
+          <div
+            role={noticeTone === 'warn' ? 'alert' : 'status'}
+            className={`flex items-start justify-between gap-3 rounded-[10px] border px-3.5 py-2.5 text-[0.83rem] font-semibold print:hidden ${
+              noticeTone === 'warn'
+                ? 'border-warn-ink/35 bg-warn-bg text-warn-ink'
+                : 'border-veg-border bg-veg-bg text-veg-ink'
+            }`}
+          >
+            <span>{notice}</span>
+            <button
+              type="button"
+              aria-label="Dismiss notice"
+              className={`shrink-0 cursor-pointer rounded p-0.5 ${
+                noticeTone === 'warn' ? 'hover:bg-warn-ink/10' : 'hover:bg-veg/10'
+              }`}
+              onClick={() => setNotice('')}
+            >
+              <X size={15} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
         <section
           aria-label="Campus concierge overview and presets"
           className="grid grid-cols-[1.3fr_1fr] items-center gap-5 rounded-[18px] bg-linear-to-br from-burgundy-950 via-burgundy-900 to-hero-end px-6.5 py-5.5 text-white shadow-[0_8px_24px_rgba(58,9,24,0.12)] max-lg:grid-cols-1 print:hidden"
@@ -999,45 +1038,6 @@ export default function App() {
             </div>
           </div>
         </section>
-
-        {error && (
-          <div
-            role="alert"
-            className="flex items-start justify-between gap-3 rounded-[10px] border border-nonveg-border bg-nonveg-bg px-3.5 py-2.5 text-[0.83rem] font-semibold text-nonveg print:hidden"
-          >
-            <span>{error}</span>
-            <button
-              type="button"
-              aria-label="Dismiss error"
-              className="shrink-0 cursor-pointer rounded p-0.5 text-nonveg hover:bg-nonveg/10"
-              onClick={() => setError('')}
-            >
-              <X size={15} aria-hidden="true" />
-            </button>
-          </div>
-        )}
-        {notice && (
-          <div
-            role={noticeTone === 'warn' ? 'alert' : 'status'}
-            className={`flex items-start justify-between gap-3 rounded-[10px] border px-3.5 py-2.5 text-[0.83rem] font-semibold print:hidden ${
-              noticeTone === 'warn'
-                ? 'border-warn-ink/35 bg-warn-bg text-warn-ink'
-                : 'border-veg-border bg-veg-bg text-veg-ink'
-            }`}
-          >
-            <span>{notice}</span>
-            <button
-              type="button"
-              aria-label="Dismiss notice"
-              className={`shrink-0 cursor-pointer rounded p-0.5 ${
-                noticeTone === 'warn' ? 'hover:bg-warn-ink/10' : 'hover:bg-veg/10'
-              }`}
-              onClick={() => setNotice('')}
-            >
-              <X size={15} aria-hidden="true" />
-            </button>
-          </div>
-        )}
 
         <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
           <div
