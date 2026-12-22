@@ -14,6 +14,7 @@ import {
   hasLiveAddressesLoaded,
   isServerLive,
   listMcpTools,
+  refreshAccessToken,
   startOAuthFlow,
   syncLiveAddresses,
 } from './mcp.js';
@@ -63,6 +64,7 @@ const OAUTH_REDIRECT_BASE_URL = validateBaseUrl(
 
 const app = express();
 app.disable('x-powered-by');
+app.set('trust proxy', 1);
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
@@ -564,6 +566,7 @@ async function handleCartApprove(server, req, res, next) {
       foodCart: sessionRef.foodCart,
       invoicePack: sessionRef.invoicePack,
       approvals: sessionRef.approvals,
+      mcp: getMcpStatus(),
       serverModes: updatedServerModes,
     });
   } catch (err) {
@@ -634,9 +637,13 @@ app.get('/api/oauth/:server/callback', async (req, res) => {
   );
 
   try {
-    const { code, state, error } = req.query;
+    const { code, state, error, error_description: errorDescription } = req.query;
     if (typeof error === 'string' && error) {
-      return res.redirect(buildAppRedirect({ oauthError: error }));
+      const desc =
+        typeof errorDescription === 'string' && errorDescription.trim()
+          ? `: ${errorDescription.trim().slice(0, 180)}`
+          : '';
+      return res.redirect(buildAppRedirect({ oauthError: `${error}${desc}` }));
     }
     if (
       typeof code !== 'string' ||
@@ -710,7 +717,7 @@ app.post('/api/cart/food/stage/:index', requireSameOrigin, async (req, res, next
     });
 
     appendTrace(sessionRef, trace);
-    res.json({ ok, foodCart, trace, stagedIndex: index, toolError });
+    res.json({ ok, foodCart, trace, stagedIndex: index, toolError, mcp: getMcpStatus() });
   } catch (err) {
     next(err);
   }
@@ -732,6 +739,17 @@ app.get('/api/mcp/:server/tools', async (req, res) => {
   } catch (err) {
     res.status(502).json({ error: err.message });
   }
+});
+
+app.post('/api/oauth/:server/refresh', requireSameOrigin, async (req, res) => {
+  const server = req.params.server;
+  try {
+    assertValidServer(server);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+  const ok = await refreshAccessToken(server);
+  res.json({ ok, mcp: getMcpStatus() });
 });
 
 app.post('/api/oauth/:server/disconnect', requireSameOrigin, (req, res) => {
