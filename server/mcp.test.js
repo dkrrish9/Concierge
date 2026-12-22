@@ -145,6 +145,13 @@ test('OAuth 2.1 + PKCE S256, state validation, missing code, cross-server, repla
   const challenge = parsed.searchParams.get('code_challenge');
   assert.ok(challenge && challenge.length === 43);
 
+  // missing expectedState cookie (undefined, null, empty) must NOT pass or consume valid state
+  for (const missingCookie of [undefined, null, '']) {
+    await assert.rejects(
+      () => mcp.completeOAuthFlow('food', 'code1', state, missingCookie),
+      (err) => err.status === 400,
+    );
+  }
   // expectedState mismatch does NOT consume valid state
   await assert.rejects(
     () => mcp.completeOAuthFlow('food', 'code1', state, 'wrong-state'),
@@ -157,7 +164,7 @@ test('OAuth 2.1 + PKCE S256, state validation, missing code, cross-server, repla
   );
   // cross-server state rejected without consuming valid food state
   await assert.rejects(
-    () => mcp.completeOAuthFlow('im', 'code1', state),
+    () => mcp.completeOAuthFlow('im', 'code1', state, state),
     (err) => err.status === 400,
   );
   assert.equal(tokenCalls, 0);
