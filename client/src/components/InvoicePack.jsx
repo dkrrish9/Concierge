@@ -3,10 +3,17 @@ import { inr, inr2 } from '../utils/format.js';
 
 const SIM_DISCLAIMER =
   'Simulated reimbursement preview — synthetic GSTINs & invoice numbers, not a valid GST tax invoice issued by Swiggy';
+const LIVE_DISCLAIMER =
+  'Live MCP order preview — invoice numbers & partner GSTINs shown are preview placeholders; obtain official GST tax invoices from your Swiggy order history';
+
+const finiteNum = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
 
 function csvCell(v) {
   const raw = v == null ? '' : String(v);
-  const safe = typeof v === 'string' && /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  const safe = typeof v !== 'number' && /^\s*[=+\-@\t\r\n]/.test(raw) ? `'${raw}` : raw;
   return `"${safe.replaceAll('"', '""')}"`;
 }
 
@@ -87,12 +94,12 @@ function buildInvoices(invoicePack, approvals, serverModes, mcpStatus) {
       streamLabel: 'Food MCP · 5% GST',
       csvStream: 'Food MCP',
       streamClass: 'text-burgundy-900',
-      taxable: Number(inv.taxableValue ?? inv.taxable ?? 0),
-      cgstVal: Number(inv.cgst ?? 0),
-      sgstVal: Number(inv.sgst ?? 0),
-      gstVal: Number(inv.gstTotal ?? inv.gst ?? 0),
-      fees: Number(inv.fees ?? inv.deliveryFee ?? 0),
-      totalVal: Number(inv.total ?? 0),
+      taxable: finiteNum(inv.taxableValue ?? inv.taxable ?? 0),
+      cgstVal: finiteNum(inv.cgst ?? 0),
+      sgstVal: finiteNum(inv.sgst ?? 0),
+      gstVal: finiteNum(inv.gstTotal ?? inv.gst ?? 0),
+      fees: finiteNum(inv.fees ?? inv.deliveryFee ?? 0),
+      totalVal: finiteNum(inv.total ?? 0),
       resolvedMode,
       approvalStatus: approvals?.food?.status,
       isApproved: Boolean(inv.approved || approvals?.food?.approved || inv.orderId),
@@ -105,15 +112,15 @@ function buildInvoices(invoicePack, approvals, serverModes, mcpStatus) {
     list.push({
       ...inv,
       stream: 'im',
-      streamLabel: 'Instamart MCP · 12–18% GST',
+      streamLabel: inv.gstRateLabel ? `Instamart MCP · ${inv.gstRateLabel} GST` : 'Instamart MCP · 12–18% GST',
       csvStream: 'Instamart MCP',
       streamClass: 'text-im-ink',
-      taxable: Number(inv.taxableValue ?? inv.taxable ?? 0),
-      cgstVal: Number(inv.cgst ?? 0),
-      sgstVal: Number(inv.sgst ?? 0),
-      gstVal: Number(inv.gstTotal ?? inv.gst ?? 0),
-      fees: Number(inv.fees ?? (inv.handlingFee || 0) + (inv.deliveryFee || 0)),
-      totalVal: Number(inv.total ?? 0),
+      taxable: finiteNum(inv.taxableValue ?? inv.taxable ?? 0),
+      cgstVal: finiteNum(inv.cgst ?? 0),
+      sgstVal: finiteNum(inv.sgst ?? 0),
+      gstVal: finiteNum(inv.gstTotal ?? inv.gst ?? 0),
+      fees: finiteNum(inv.fees ?? (inv.handlingFee || 0) + (inv.deliveryFee || 0)),
+      totalVal: finiteNum(inv.total ?? 0),
       resolvedMode,
       approvalStatus: approvals?.im?.status,
       isApproved: Boolean(inv.approved || approvals?.im?.approved || inv.orderId),
@@ -123,13 +130,13 @@ function buildInvoices(invoicePack, approvals, serverModes, mcpStatus) {
   return { foodMode, imMode, allInvoices: list };
 }
 
-function downloadCsv(invoicePack, allInvoices, totals) {
+function downloadCsv(invoicePack, allInvoices, totals, anySim = true) {
   const rows = [
     ['Pack ID', invoicePack.packId || ''],
     ['Event', invoicePack.eventName || ''],
     ['Drop Point', invoicePack.dropPoint || ''],
     ['Date', invoicePack.date || ''],
-    ['Disclaimer', SIM_DISCLAIMER],
+    ['Disclaimer', anySim ? SIM_DISCLAIMER : LIVE_DISCLAIMER],
     [],
     [
       'Invoice No',
@@ -278,7 +285,7 @@ export default function InvoicePack({
           <button
             type="button"
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-[10px] border border-rose-strong bg-blush-50 px-3.5 py-2.5 text-[0.83rem] font-semibold text-burgundy-900 transition hover:bg-blush-200"
-            onClick={() => downloadCsv(invoicePack, allInvoices, totals)}
+            onClick={() => downloadCsv(invoicePack, allInvoices, totals, anySim)}
           >
             <Download size={15} aria-hidden="true" />
             Download CSV
@@ -299,10 +306,10 @@ export default function InvoicePack({
           role="note"
           className="mb-4 rounded-xl border border-warn-ink/25 bg-warn-bg px-3.5 py-2.5 text-[0.8rem] font-medium text-warn-ink print:border-warn-ink/50 print:text-[10px]"
         >
-          {SIM_DISCLAIMER}
+          {anySim ? SIM_DISCLAIMER : LIVE_DISCLAIMER}
         </div>
 
-        <div className="mb-4.5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mb-4.5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 print:grid-cols-4 print:gap-2">
           <div className="rounded-xl border border-rose-border bg-blush-50 px-4 py-3.5">
             <div className="text-[0.72rem] font-bold tracking-wider text-ink-subtle uppercase">
               Approved Cap
@@ -345,6 +352,7 @@ export default function InvoicePack({
         </div>
 
         <div
+          role="region"
           className="overflow-x-auto print:overflow-visible"
           tabIndex={0}
           aria-label="Invoice breakdown table"
@@ -436,19 +444,19 @@ export default function InvoicePack({
                     <td className="border-b border-blush-200 px-2.5 py-2.5 font-mono text-[0.74rem] print:px-1.5 print:py-1.5 print:text-[10px]">
                       {inv.hsnSac}
                     </td>
-                    <td className="border-b border-blush-200 px-2.5 py-2.5 text-right font-mono print:px-1.5 print:py-1.5 print:text-[10px]">
+                    <td className="border-b border-blush-200 px-2.5 py-2.5 text-right font-mono whitespace-nowrap print:px-1.5 print:py-1.5 print:text-[10px]">
                       {inr2(inv.taxable)}
                     </td>
-                    <td className="border-b border-blush-200 px-2.5 py-2.5 text-right font-mono print:px-1.5 print:py-1.5 print:text-[10px]">
+                    <td className="border-b border-blush-200 px-2.5 py-2.5 text-right font-mono whitespace-nowrap print:px-1.5 print:py-1.5 print:text-[10px]">
                       {inr2(inv.cgstVal)}
                     </td>
-                    <td className="border-b border-blush-200 px-2.5 py-2.5 text-right font-mono print:px-1.5 print:py-1.5 print:text-[10px]">
+                    <td className="border-b border-blush-200 px-2.5 py-2.5 text-right font-mono whitespace-nowrap print:px-1.5 print:py-1.5 print:text-[10px]">
                       {inr2(inv.sgstVal)}
                     </td>
-                    <td className="border-b border-blush-200 px-2.5 py-2.5 text-right font-mono print:px-1.5 print:py-1.5 print:text-[10px]">
+                    <td className="border-b border-blush-200 px-2.5 py-2.5 text-right font-mono whitespace-nowrap print:px-1.5 print:py-1.5 print:text-[10px]">
                       {inr2(inv.fees)}
                     </td>
-                    <td className="border-b border-blush-200 px-2.5 py-2.5 text-right font-mono font-bold print:px-1.5 print:py-1.5 print:text-[10px]">
+                    <td className="border-b border-blush-200 px-2.5 py-2.5 text-right font-mono font-bold whitespace-nowrap print:px-1.5 print:py-1.5 print:text-[10px]">
                       {inr2(inv.totalVal)}
                     </td>
                     <td className="border-b border-blush-200 px-2.5 py-2.5 print:px-1.5 print:py-1.5 print:text-[10px]">
@@ -481,19 +489,19 @@ export default function InvoicePack({
                     (GST {inr2(totals.gst)})
                   </span>
                 </th>
-                <td className="border-t-2 border-rose-border px-2.5 py-2.5 text-right font-mono print:px-1.5 print:py-1.5 print:text-[10px]">
+                <td className="border-t-2 border-rose-border px-2.5 py-2.5 text-right font-mono whitespace-nowrap print:px-1.5 print:py-1.5 print:text-[10px]">
                   {inr2(totals.taxable)}
                 </td>
-                <td className="border-t-2 border-rose-border px-2.5 py-2.5 text-right font-mono print:px-1.5 print:py-1.5 print:text-[10px]">
+                <td className="border-t-2 border-rose-border px-2.5 py-2.5 text-right font-mono whitespace-nowrap print:px-1.5 print:py-1.5 print:text-[10px]">
                   {inr2(totals.cgst)}
                 </td>
-                <td className="border-t-2 border-rose-border px-2.5 py-2.5 text-right font-mono print:px-1.5 print:py-1.5 print:text-[10px]">
+                <td className="border-t-2 border-rose-border px-2.5 py-2.5 text-right font-mono whitespace-nowrap print:px-1.5 print:py-1.5 print:text-[10px]">
                   {inr2(totals.sgst)}
                 </td>
-                <td className="border-t-2 border-rose-border px-2.5 py-2.5 text-right font-mono print:px-1.5 print:py-1.5 print:text-[10px]">
+                <td className="border-t-2 border-rose-border px-2.5 py-2.5 text-right font-mono whitespace-nowrap print:px-1.5 print:py-1.5 print:text-[10px]">
                   {inr2(totals.fees)}
                 </td>
-                <td className="border-t-2 border-rose-border px-2.5 py-2.5 text-right font-mono print:px-1.5 print:py-1.5 print:text-[10px]">
+                <td className="border-t-2 border-rose-border px-2.5 py-2.5 text-right font-mono whitespace-nowrap print:px-1.5 print:py-1.5 print:text-[10px]">
                   {inr2(totals.total)}
                 </td>
                 <td className="border-t-2 border-rose-border px-2.5 py-2.5 text-left text-[0.72rem] font-medium text-ink-muted print:px-1.5 print:py-1.5 print:text-[10px]">

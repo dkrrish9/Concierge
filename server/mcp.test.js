@@ -197,21 +197,30 @@ test('OAuth 2.1 + PKCE S256, state validation, missing code, cross-server, repla
 });
 
 test('DCR coalesces concurrent /start calls and re-registers when redirectUri changes', async () => {
+  let discoveryCalls = 0;
   let dcrCalls = 0;
   let releaseDcr;
+  let markDcrEntered;
   const dcrGate = new Promise((resolve) => {
     releaseDcr = resolve;
+  });
+  const dcrEntered = new Promise((resolve) => {
+    markDcrEntered = resolve;
   });
 
   globalThis.fetch = async (url, init = {}) => {
     const u = String(url);
     if (u.endsWith('/.well-known/oauth-authorization-server')) {
+      discoveryCalls += 1;
       return jsonResponse(discoveryBody());
     }
     if (u === 'https://mcp.swiggy.com/auth/register') {
       dcrCalls += 1;
       const body = JSON.parse(init.body);
-      if (dcrCalls === 1) await dcrGate;
+      if (dcrCalls === 1) {
+        markDcrEntered();
+        await dcrGate;
+      }
       return jsonResponse({ client_id: `cid-im-${dcrCalls}`, redirect: body.redirect_uris[0] });
     }
     throw new Error(`Unexpected URL: ${u}`);
@@ -221,7 +230,11 @@ test('DCR coalesces concurrent /start calls and re-registers when redirectUri ch
   const r2 = 'http://127.0.0.1:5173/api/oauth/im/callback';
   const p1 = mcp.startOAuthFlow('im', r1);
   const p2 = mcp.startOAuthFlow('im', r1);
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await dcrEntered;
+  while (discoveryCalls < 2) {
+    await Promise.resolve();
+  }
+  await Promise.resolve();
   releaseDcr();
   const [f1, f2] = await Promise.all([p1, p2]);
   assert.equal(dcrCalls, 1);

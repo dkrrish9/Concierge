@@ -123,13 +123,18 @@ export function validateEventInput(raw = {}, options = {}) {
     }
   }
 
+  const normalizeAllergy = (a) => {
+    const t = a.trim().toLowerCase();
+    if (!t) return '';
+    if (t === 'eggs') return 'egg';
+    if (t === 'peanut') return 'peanuts';
+    if (/^(?:tree[\s-]*)?nuts?$/.test(t)) return 'nuts';
+    return t;
+  };
   const allergies = Array.isArray(raw.allergies)
-    ? raw.allergies.map((a) => String(a).trim().toLowerCase()).filter(Boolean)
+    ? raw.allergies.filter((a) => typeof a === 'string').map(normalizeAllergy).filter(Boolean)
     : typeof raw.allergies === 'string'
-      ? raw.allergies
-          .split(',')
-          .map((a) => a.trim().toLowerCase())
-          .filter(Boolean)
+      ? raw.allergies.split(',').map(normalizeAllergy).filter(Boolean)
       : [];
 
   return {
@@ -154,9 +159,9 @@ export function parsePromptFallback(prompt, baseInput = DEFAULT_PRESET) {
   const text = prompt.toLowerCase();
 
   const hc = text.match(
-    /\b(\d{2,4})[\s-]*(?:people|ppl|persons|person|students|attendees|pax|heads|folks)\b/,
+    /\b(\d{1,3}(?:,\d{3})+|\d{2,4})[\s-]*(?:people|ppl|persons?|students?|attendees?|pax|heads?|folks)\b/,
   );
-  if (hc) out.headcount = Math.min(300, Math.max(30, Number(hc[1])));
+  if (hc) out.headcount = Math.min(300, Math.max(30, Number(hc[1].replaceAll(',', ''))));
 
   // Prefer explicit per-head currency values over total budgets; support commas and "k" suffix.
   const currencyMatches = [
@@ -171,18 +176,21 @@ export function parsePromptFallback(prompt, baseInput = DEFAULT_PRESET) {
       const val = hasK ? rawVal * 1000 : rawVal;
       const suffix = (m[3] || '').toLowerCase();
       const isPerHead = /^\/\s*(?:head|person)$|^per\s*(?:head|person)$|^pp$|^each$/.test(suffix);
+      const isExplicitTotal = suffix === 'total';
       const isTotal =
-        suffix === 'total' || (!isPerHead && val >= 2000 && (/\btotal\b/.test(text) || hasK));
-      return { val, isPerHead, isTotal };
+        isExplicitTotal ||
+        (!isPerHead && (hasK ? val >= 1500 : val > 1000 && (/\btotal\b/.test(text) || /,/.test(m[1]))));
+      return { val, isPerHead, isExplicitTotal, isTotal };
     });
 
     const perHeadMatch = parsedAmounts.find((m) => m.isPerHead);
-    const totalMatch = parsedAmounts.find((m) => m.isTotal);
+    const totalMatch =
+      parsedAmounts.find((m) => m.isExplicitTotal) || parsedAmounts.find((m) => m.isTotal);
     const fallbackMatch = parsedAmounts.find((m) => m.val >= 50 && m.val <= 1000);
     if (perHeadMatch) {
       out.budgetPerHead = Math.round(perHeadMatch.val);
-    } else if (totalMatch && out.headcount) {
-      out.budgetPerHead = Math.round(totalMatch.val / out.headcount);
+    } else if (totalMatch) {
+      out.budgetPerHead = Math.round(totalMatch.val / (Number(out.headcount) || DEFAULT_PRESET.headcount));
     } else if (fallbackMatch) {
       out.budgetPerHead = Math.round(fallbackMatch.val);
     }
@@ -196,10 +204,10 @@ export function parsePromptFallback(prompt, baseInput = DEFAULT_PRESET) {
   const bareRatio = [...text.matchAll(/\b(\d{1,3})\s*[:/]\s*(\d{1,3})\b/g)].find(
     (m) => Number(m[1]) + Number(m[2]) === 100,
   );
-  if (/\b(?:all|100%|pure|only)\s*non[-\s]?veg\b|\bnon[-\s]?veg\s*only\b/.test(text)) {
+  if (/\b(?:all|100%|pure|only)[\s-]*non[-\s]?veg\b|\bnon[-\s]?veg[\s-]*only\b/.test(text)) {
     out.vegPercent = 0;
     mentionsDiet = true;
-  } else if (/\b(?:all|100%|pure|only)\s*veg\b|\bveg\s*only\b/.test(text)) {
+  } else if (/\b(?:all|100%|pure|only)[\s-]*veg\b|\bveg[\s-]*only\b/.test(text)) {
     out.vegPercent = 100;
     mentionsDiet = true;
   } else if (nonVegRatio && Number(nonVegRatio[1]) + Number(nonVegRatio[2]) === 100) {
@@ -219,10 +227,14 @@ export function parsePromptFallback(prompt, baseInput = DEFAULT_PRESET) {
     mentionsDiet = true;
   }
 
+  const prevEventType = out.eventType;
   if (text.includes('hackathon')) out.eventType = 'Hackathon';
   else if (text.includes('workshop')) out.eventType = 'Workshop';
   else if (text.includes('fest')) out.eventType = 'Fest Crew';
   else if (text.includes('club')) out.eventType = 'Club Meet';
+  if (out.eventType !== prevEventType) {
+    out.eventName = `Campus ${out.eventType}`;
+  }
 
   const timeMatches = [
     ...text.matchAll(/\b(?:before|by|at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/gi),
@@ -268,7 +280,7 @@ export function parsePromptFallback(prompt, baseInput = DEFAULT_PRESET) {
 
   // Mask peanuts before matching nuts so "peanut-free" does not double-emit "nuts".
   const noAllergies =
-    /\bno\s+(?:allergies|exclusions|dietary\s+(?:restrictions|exclusions))\b|\b(?:allergen|allergy)[\s-]*free\b/.test(
+    /\b(?:no|zero|without)\s+(?:allergies|exclusions|dietary\s+(?:restrictions|exclusions))\b|\bno\s+allergens?\b|\b(?:allergen|allergy)[\s-]*free\b/.test(
       text,
     );
   const allergyText = text.replace(/\bpeanuts?\b/g, 'peanuttoken');
@@ -318,8 +330,9 @@ function buildInstamartCart(headcount, includeAllExtras = true, { liveSkus = nul
     const packSize = Math.max(1, Number(sku.packSize || 1));
     const qty = Math.ceil(headcount / packSize);
     const liveCartQuantity = hasLive ? Math.max(1, Math.min(qty, Number(sku.maxQty || 10))) : qty;
+    const gstRate = sku.gstRate ?? 0.12;
     const lineSubtotal = round2(qty * sku.price);
-    const gstAmount = round2(lineSubtotal * sku.gstRate);
+    const gstAmount = round2(lineSubtotal * gstRate);
     return {
       spinId: sku.spinId,
       skuId: sku.skuId,
@@ -332,7 +345,7 @@ function buildInstamartCart(headcount, includeAllExtras = true, { liveSkus = nul
       unitsCovered: qty * packSize,
       unitPrice: sku.price,
       hsn: sku.hsn || '2106',
-      gstRate: sku.gstRate ?? 0.12,
+      gstRate,
       allergens: Array.isArray(sku.allergens) ? [...sku.allergens] : [],
       lineSubtotal,
       gstAmount,
@@ -344,7 +357,13 @@ function buildInstamartCart(headcount, includeAllExtras = true, { liveSkus = nul
   const subtotal = round2(items.reduce((s, i) => s + i.lineSubtotal, 0));
   const gst = roundRupee(items.reduce((s, i) => s + i.gstAmount, 0));
   const store = hasLive
-    ? liveStore || { ...INSTAMART_DARK_STORE, storeId: 'im_live', name: 'Swiggy Instamart (Live)' }
+    ? liveStore || {
+        ...INSTAMART_DARK_STORE,
+        storeId: 'im_live',
+        name: 'Swiggy Instamart (Live)',
+        gstin: 'Live Swiggy Instamart',
+        fssai: '',
+      }
     : INSTAMART_DARK_STORE;
   const handlingFee = store.handlingFee ?? INSTAMART_DARK_STORE.handlingFee;
   const deliveryFee = subtotal >= 999 ? 0 : 35;
@@ -446,9 +465,12 @@ function buildRestaurantSplit(vegBoxes, nonVegBoxes, tier, { liveRestaurants = n
         }
       }
       const subtotal = round2(items.reduce((s, i) => s + i.lineSubtotal, 0));
-      const packaging = round2(boxCount * restaurant.packagingPerBox);
+      const packagingPerBox = restaurant.packagingPerBox ?? 0;
+      const gstRate = restaurant.gstRate ?? 0.05;
+      const hsnSac = restaurant.hsnSac || '996331';
+      const packaging = round2(boxCount * packagingPerBox);
       const deliveryFee = subtotal >= 5000 ? 0 : 59;
-      const gst = roundRupee((subtotal + packaging) * restaurant.gstRate);
+      const gst = roundRupee((subtotal + packaging) * gstRate);
       const total = roundRupee(subtotal + packaging + deliveryFee + gst);
 
       return {
@@ -460,8 +482,8 @@ function buildRestaurantSplit(vegBoxes, nonVegBoxes, tier, { liveRestaurants = n
         tier: restaurant.tier,
         gstin: restaurant.gstin,
         fssai: restaurant.fssai,
-        hsnSac: restaurant.hsnSac,
-        gstRate: restaurant.gstRate,
+        hsnSac,
+        gstRate,
         vegQty,
         nonVegQty,
         boxCount,
@@ -568,10 +590,13 @@ export function computePlan(rawInput = {}, options = {}) {
   const allergenWarnings = [];
   const checkAllergens = (sourceName, items) => {
     for (const item of items) {
+      const itemAllergens = Array.isArray(item.allergens)
+        ? item.allergens.map((x) => String(x).toLowerCase())
+        : [];
       const hit = input.allergies.filter(
         (a) =>
-          item.allergens?.includes(a) ||
-          (a === 'nuts' && item.allergens?.some((x) => x.includes('nut'))),
+          itemAllergens.includes(a) ||
+          (a === 'nuts' && itemAllergens.some((x) => x.includes('nut'))),
       );
       if (hit.length) {
         allergenWarnings.push(`${sourceName}: ${item.name} contains ${hit.join(', ')}`);
@@ -624,7 +649,7 @@ export function computePlan(rawInput = {}, options = {}) {
 function resolveInvoiceState(approval, fallbackMode) {
   const mode = approval?.mode || fallbackMode || 'simulated';
   if (approval?.status === 'SIMULATED_FALLBACK' || mode === 'simulated-fallback') {
-    return { mode, status: 'SIMULATED_FALLBACK', approved: false };
+    return { mode: 'simulated-fallback', status: 'SIMULATED_FALLBACK', approved: false };
   }
   if (approval?.status) {
     return { mode, status: approval.status, approved: approval.approved === true };
@@ -639,30 +664,46 @@ export function buildInvoicePack(plan, foodCart, imCart, approvals = {}, serverM
   const dateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(
     new Date(),
   );
-  const foodState = resolveInvoiceState(approvals.food, serverModes.food);
-  const imState = resolveInvoiceState(approvals.im, serverModes.im);
+  const foodDiscoveryFailed =
+    foodCart.stageStatus === 'error' ||
+    (foodCart.restaurants?.length > 0 && foodCart.restaurants.every((r) => r.stageStatus === 'error'));
+  const imDiscoveryFailed = imCart.stageStatus === 'error';
+  const effectiveFoodMode =
+    foodDiscoveryFailed && serverModes.food === 'live'
+      ? 'simulated-fallback'
+      : serverModes.food || (foodCart.dataSource === 'live' ? 'live' : 'simulated');
+  const effectiveImMode =
+    imDiscoveryFailed && serverModes.im === 'live'
+      ? 'simulated-fallback'
+      : serverModes.im || (imCart.dataSource === 'live' ? 'live' : 'simulated');
+  const imState = resolveInvoiceState(approvals.im, effectiveImMode);
 
-  const foodInvoices = foodCart.restaurants.map((r, idx) => ({
-    invoiceNo: `SWG-FOOD-${dateStr.replaceAll('-', '')}-${idx + 1}`,
-    issuedBy: `${r.name} (via Swiggy Food)`,
-    gstin: r.gstin,
-    fssai: r.fssai,
-    hsnSac: r.hsnSac,
-    category: 'Restaurant Meal Boxes (5% GST)',
-    taxableValue: r.bill.subtotal + r.bill.packaging,
-    cgst: r.bill.cgst,
-    sgst: r.bill.sgst,
-    gstTotal: r.bill.gst,
-    deliveryFee: r.bill.deliveryFee,
-    total: r.bill.total,
-    mode: foodState.mode,
-    status: foodState.status,
-    approved: foodState.approved,
-    orderId: approvals.food?.orderIds?.[idx] || null,
-  }));
+  const foodInvoices = foodCart.restaurants.map((r, idx) => {
+    const kApproval = approvals.foodKitchens?.[idx] || approvals.food;
+    const foodState = resolveInvoiceState(kApproval, effectiveFoodMode);
+    return {
+      invoiceNo: `SWG-FOOD-${dateStr.replaceAll('-', '')}-${idx + 1}`,
+      issuedBy: `${r.name} (via Swiggy Food)`,
+      gstin: r.gstin,
+      fssai: r.fssai,
+      hsnSac: r.hsnSac,
+      category: 'Restaurant Meal Boxes (5% GST)',
+      taxableValue: r.bill.subtotal + r.bill.packaging,
+      cgst: r.bill.cgst,
+      sgst: r.bill.sgst,
+      gstTotal: r.bill.gst,
+      deliveryFee: r.bill.deliveryFee,
+      total: r.bill.total,
+      mode: foodState.mode,
+      status: foodState.status,
+      approved: foodState.approved,
+      orderId:
+        approvals.foodKitchens?.[idx]?.orderIds?.[0] || approvals.food?.orderIds?.[idx] || null,
+    };
+  });
 
-  const imHsnSac = [...new Set(imCart.items.map((i) => i.hsn))].join(' / ');
-  const imGstRates = [...new Set(imCart.items.map((i) => Math.round(i.gstRate * 100)))].sort(
+  const imHsnSac = [...new Set(imCart.items.map((i) => i.hsn).filter(Boolean))].join(' / ');
+  const imGstRates = [...new Set(imCart.items.map((i) => Math.round((i.gstRate ?? 0.12) * 100)))].sort(
     (a, b) => a - b,
   );
   const imGstLabel = imGstRates.map((r) => `${r}%`).join(' / ');

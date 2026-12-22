@@ -190,13 +190,13 @@ test('delivery-fee boundaries: 60 vs 61 (80% veg), 80 vs 81 (70% veg), and hc=30
 
 test('buildInvoicePack 5-arg transitions: Draft -> partial -> full -> SIMULATED_FALLBACK -> mixed', () => {
   const { plan, foodCart, imCart } = computePlan(DEFAULT_PRESET);
-  const expectedIstDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(
-    new Date(),
-  );
+  const istFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' });
+  const beforeDate = istFmt.format(new Date());
 
   // Draft
   const draft = buildInvoicePack(plan, foodCart, imCart, {}, { food: 'simulated', im: 'simulated' });
-  assert.equal(draft.date, expectedIstDate);
+  const afterDate = istFmt.format(new Date());
+  assert.ok(draft.date === beforeDate || draft.date === afterDate);
   assert.match(draft.date, /^\d{4}-\d{2}-\d{2}$/);
   assert.equal(draft.packMode, 'simulated');
   assert.equal(draft.anySimulated, true);

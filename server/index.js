@@ -147,13 +147,17 @@ function isAllowedOrigin(origin, req) {
     return false;
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-  if (APP_BASE_URL && parsed.origin === APP_BASE_URL.origin) return true;
+  if (APP_BASE_URL) return parsed.origin === APP_BASE_URL.origin;
   const reqHost = req.get('host');
-  if (
-    reqHost &&
-    (parsed.origin === `http://${reqHost}` || parsed.origin === `https://${reqHost}`)
-  ) {
-    return true;
+  if (reqHost) {
+    const match = LOCAL_HOST_RE.exec(reqHost);
+    if (
+      match &&
+      (Number(match[2]) === PORT || Number(match[2]) === 5173) &&
+      parsed.origin === `http://${reqHost}`
+    ) {
+      return true;
+    }
   }
   const portNum = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
   return (
@@ -329,7 +333,7 @@ async function handleCartApprove(server, req, res, next) {
     server === 'food' &&
     Boolean(foodCart?.sequentialStaging && foodCart.restaurants.length > 1);
   let restaurantIndex = null;
-  if (isSequential && req.body.restaurantIndex !== undefined) {
+  if (isSequential) {
     const idx = req.body.restaurantIndex;
     if (
       typeof idx !== 'number' ||
@@ -568,6 +572,7 @@ async function handleCartApprove(server, req, res, next) {
       approvals: sessionRef.approvals,
       mcp: getMcpStatus(),
       serverModes: updatedServerModes,
+      mcp: getMcpStatus(),
     });
   } catch (err) {
     next(err);
@@ -687,6 +692,9 @@ app.post('/api/cart/food/stage/:index', requireSameOrigin, async (req, res, next
         error: `Food Kitchen ${index + 1} has already been approved for this plan.`,
       });
     }
+    if (approveInFlight.get(sessionRef)?.has('food')) {
+      return res.status(409).json({ error: 'Food approval is already in progress.' });
+    }
 
     const trace = [];
     const stageRes = await callMcpTool(
@@ -798,8 +806,8 @@ if (fs.existsSync(indexHtml)) {
   );
 }
 
-app.use((err, _req, res, _next) => {
-  if (res.headersSent) return;
+app.use((err, _req, res, next) => {
+  if (res.headersSent) return next(err);
   const status =
     Number.isInteger(err?.status) && err.status >= 400 && err.status <= 499 ? err.status : 500;
   if (status >= 500) {

@@ -1,6 +1,7 @@
 const inrIntFmt = new Intl.NumberFormat('en-IN', {
   style: 'currency',
   currency: 'INR',
+  minimumFractionDigits: 0,
   maximumFractionDigits: 0,
 });
 
@@ -11,16 +12,19 @@ const inrDecFmt = new Intl.NumberFormat('en-IN', {
   maximumFractionDigits: 2,
 });
 
-export function inr(n) {
-  if (n == null || n === '') return '—';
+function toFiniteNumber(n) {
+  if (n == null || typeof n === 'boolean') return null;
+  if (typeof n === 'string' && n.trim() === '') return null;
   const num = Number(n);
-  if (!Number.isFinite(num)) return '—';
-  return inrIntFmt.format(num);
+  return Number.isFinite(num) ? num : null;
+}
+
+export function inr(n) {
+  const num = toFiniteNumber(n);
+  return num === null ? '—' : inrIntFmt.format(num);
 }
 
 export function inr2(n) {
-  if (n == null || n === '') return '—';
-  const num = Number(n);
-  if (!Number.isFinite(num)) return '—';
-  return inrDecFmt.format(num);
+  const num = toFiniteNumber(n);
+  return num === null ? '—' : inrDecFmt.format(num);
 }

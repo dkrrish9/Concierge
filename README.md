@@ -33,7 +33,7 @@ swiggy/
 │   ├── catalog.js                  # Simulated campus addresses, restaurants & Instamart SKUs
 │   ├── mcp.js                      # Dual Swiggy MCP client (OAuth 2.1 + PKCE + DCR) + simulation fallback
 │   ├── gemini.js                   # Gemini REST tool-calling loop + deterministic fallback
-│   └── *.test.js                   # node --test suites: planner, api, catalog, gemini, mcp (34 tests)
+│   └── *.test.js                   # node --test suites: planner, api, catalog, gemini, mcp (41 tests)
 └── client/
     ├── package.json                # react, react-dom, lucide-react; devDeps: vite, @vitejs/plugin-react, tailwindcss, @tailwindcss/vite (Node >=24)
     ├── vite.config.js              # react() + @tailwindcss/vite + dev/preview proxy: /api -> http://127.0.0.1:3001 (changeOrigin: false)

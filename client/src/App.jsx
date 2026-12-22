@@ -70,7 +70,7 @@ function formatTokenCountdown(msRemaining) {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 const INPUT_CLS =
-  'min-w-0 w-full rounded-[9px] border border-rose-strong bg-white px-2.5 py-2 text-[0.84rem] outline-hidden focus:border-burgundy-700 focus:ring-3 focus:ring-burgundy-700/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-burgundy-700';
+  'min-w-0 w-full rounded-[9px] border border-[#a57082] bg-white px-2.5 py-2 text-[0.84rem] outline-hidden focus:border-burgundy-700 focus:ring-3 focus:ring-burgundy-700/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-burgundy-700';
 
 const TABS = [
   { id: 'plan', icon: Sparkles, label: '1. Plan & Dual Carts' },
@@ -104,9 +104,16 @@ async function fetchJson(url, opts = {}, timeoutMs = 20000) {
     const res = await fetch(url, { ...opts, signal: controller.signal });
     const contentType = res.headers.get('content-type') || '';
     const isJson = contentType.toLowerCase().includes('application/json');
-    const body = isJson ? await res.json() : null;
 
     if (!res.ok) {
+      let body = null;
+      if (isJson) {
+        try {
+          body = await res.json();
+        } catch {
+          body = null;
+        }
+      }
       const errMsg =
         body?.error ||
         body?.message ||
@@ -116,7 +123,7 @@ async function fetchJson(url, opts = {}, timeoutMs = 20000) {
     if (!isJson) {
       throw new Error(`Unexpected non-JSON response (HTTP ${res.status}).`);
     }
-    return body;
+    return await res.json();
   } catch (err) {
     if (timedOut) {
       throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s. Please retry.`);
@@ -147,14 +154,14 @@ function sameAllergies(a = [], b = []) {
   return sa.length === sb.length && sa.every((val, i) => val === sb[i]);
 }
 
-function isPresetMatch(form, preset) {
+function isPresetMatch(form, preset, { ignoreDropPoint = false } = {}) {
   return (
     form.eventType === preset.eventType &&
     Number(form.headcount) === Number(preset.headcount) &&
     Number(form.budgetPerHead) === Number(preset.budgetPerHead) &&
     Number(form.vegPercent) === Number(preset.vegPercent) &&
     form.targetTime === preset.targetTime &&
-    form.campusDropPoint === preset.campusDropPoint &&
+    (ignoreDropPoint || form.campusDropPoint === preset.campusDropPoint) &&
     sameAllergies(form.allergies, preset.allergies)
   );
 }
@@ -189,7 +196,7 @@ function ApprovePanel({
   orderLabel,
 }) {
   const isFallback = isFallbackApproval(approval);
-  const modeLabel = serverMode === 'live' ? 'LIVE' : 'SIMULATED';
+  const modeLabel = isFallback ? 'SIMULATED FALLBACK' : serverMode === 'live' ? 'LIVE' : 'SIMULATED';
   const fallbackErr = sanitizeShortError(approval?.fallbackError);
 
   return (
@@ -242,18 +249,33 @@ function ApprovePanel({
           <div className="flex items-center justify-between gap-2">
             <span
               className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[0.68rem] font-bold tracking-wide uppercase ${
-                serverMode === 'live'
-                  ? 'border-veg-border bg-veg-bg text-veg-ink'
-                  : 'border-rose-border bg-blush-100 text-burgundy-900'
+                isFallback
+                  ? 'border-warn-ink/35 bg-warn-bg text-warn-ink'
+                  : serverMode === 'live'
+                    ? 'border-veg-border bg-veg-bg text-veg-ink'
+                    : 'border-rose-border bg-blush-100 text-burgundy-900'
               }`}
             >
               <span
                 aria-hidden="true"
-                className={`size-1.5 rounded-full ${serverMode === 'live' ? 'bg-veg' : 'bg-burgundy-700'}`}
+                className={`size-1.5 rounded-full ${
+                  isFallback ? 'bg-warn-ink' : serverMode === 'live' ? 'bg-veg' : 'bg-burgundy-700'
+                }`}
               />
               {modeLabel}
             </span>
           </div>
+
+          {isFallback && !approveError && (
+            <div
+              role="alert"
+              className="rounded-[9px] border border-warn-ink/35 bg-warn-bg px-3 py-2 text-[0.75rem] font-semibold text-warn-ink"
+            >
+              Simulated fallback (live checkout failed
+              {fallbackErr ? `: ${fallbackErr}` : ' — see JSON-RPC Trace'}). Disconnect MCP in the
+              header to test simulated checkout directly.
+            </div>
+          )}
 
           {overBudget && (
             <div className="flex flex-col gap-1.5 rounded-[9px] border border-warn-ink/30 bg-warn-bg px-3 py-2 text-[0.75rem] text-warn-ink">
@@ -417,16 +439,16 @@ export default function App() {
   async function generatePlan(payload, usePrompt = false, opts = {}) {
     const { clearError = true, clearNotice = true, skipConfirm = false, signal } = opts;
 
-    if (!skipConfirm && !confirmOverwriteApprovals()) {
-      return false;
-    }
-
     const bphErr = validateBudgetPerHead(payload.budgetPerHead);
     if (bphErr) {
       setBudgetError(bphErr);
       return false;
     }
     setBudgetError('');
+
+    if (!skipConfirm && !confirmOverwriteApprovals()) {
+      return false;
+    }
 
     if (planAbortRef.current) {
       planAbortRef.current.abort();
@@ -502,7 +524,7 @@ export default function App() {
       if (signal) {
         signal.removeEventListener('abort', onExternalAbort);
       }
-      if (reqId === planReqIdRef.current) {
+      if (!signal?.aborted && reqId === planReqIdRef.current) {
         setLoading(false);
       }
     }
@@ -631,17 +653,26 @@ export default function App() {
         setHealth((h) => (h ? { ...h, mcp: json.mcp } : h));
       }
       setTrace((prev) => [...prev, ...(json.trace || [])]);
+      if (json.mcp) setHealth((h) => (h ? { ...h, mcp: json.mcp } : h));
       setData((prev) => {
         if (!prev || !json.invoicePack) return prev;
         const nextFood = json.foodCart ? { foodCart: json.foodCart } : {};
-        if (!prev.invoicePack) return { ...prev, ...nextFood, invoicePack: json.invoicePack };
+        const nextModes = json.serverModes ? { serverModes: json.serverModes } : {};
+        if (!prev.invoicePack) {
+          return { ...prev, ...nextFood, ...nextModes, invoicePack: json.invoicePack };
+        }
         return {
           ...prev,
           ...nextFood,
-          invoicePack:
-            server === 'food'
-              ? { ...prev.invoicePack, foodInvoices: json.invoicePack.foodInvoices }
-              : { ...prev.invoicePack, imInvoice: json.invoicePack.imInvoice },
+          ...nextModes,
+          invoicePack: {
+            ...prev.invoicePack,
+            packMode: json.invoicePack.packMode,
+            anySimulated: json.invoicePack.anySimulated,
+            ...(server === 'food'
+              ? { foodInvoices: json.invoicePack.foodInvoices }
+              : { imInvoice: json.invoicePack.imInvoice }),
+          },
         };
       });
 
@@ -695,6 +726,7 @@ export default function App() {
         setData((prev) => (prev ? { ...prev, foodCart: json.foodCart } : prev));
       }
       if (json.toolError) {
+        setNotice('');
         setError(`Kitchen ${index + 1} staging error: ${json.toolError}`);
       } else {
         setNoticeTone('success');
@@ -702,6 +734,7 @@ export default function App() {
         setConfirmed((c) => ({ ...c, food: false }));
       }
     } catch (err) {
+      setNotice('');
       setError(`Kitchen ${index + 1} staging failed: ${err.message}`);
     } finally {
       setStagingKitchen(null);
@@ -717,6 +750,19 @@ export default function App() {
       if (json.mcp) setHealth((h) => (h ? { ...h, mcp: json.mcp } : h));
       if (json.addresses) setAddresses(json.addresses);
       if (json.addressSource) setAddressSource(json.addressSource);
+      if (json.mcp) {
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                serverModes: {
+                  food: json.mcp.food?.mode || 'simulated',
+                  im: json.mcp.im?.mode || 'simulated',
+                },
+              }
+            : prev,
+        );
+      }
       let nextForm = form;
       if (
         Array.isArray(json.addresses) &&
@@ -730,6 +776,7 @@ export default function App() {
       setNotice(`Disconnected ${SERVER_LABELS[server]} MCP session; reverted to simulated mode.`);
       await generatePlan(nextForm, false, { clearNotice: false, skipConfirm: true });
     } catch (err) {
+      setNotice('');
       setError(`Could not disconnect ${SERVER_LABELS[server]} MCP: ${err.message}`);
     } finally {
       setDisconnecting((prev) => ({ ...prev, [server]: false }));
@@ -748,7 +795,9 @@ export default function App() {
   function handleModifyPlan() {
     setActiveTab('plan');
     requestAnimationFrame(() => {
-      briefRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+      briefRef.current?.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+      document.getElementById('brief-prompt')?.focus({ preventScroll: true });
     });
   }
 
@@ -769,9 +818,21 @@ export default function App() {
     if (loading || anyApproving) return;
     if (!confirmOverwriteApprovals()) return;
     setActiveTab('plan');
-    setForm(preset);
+    const keepLiveDrop =
+      addressSource === 'live' &&
+      addresses.length > 0 &&
+      !addresses.some((a) => a.addressId === preset.campusDropPoint);
+    const nextPreset = keepLiveDrop
+      ? {
+          ...preset,
+          campusDropPoint: addresses.some((a) => a.addressId === form.campusDropPoint)
+            ? form.campusDropPoint
+            : addresses[0].addressId,
+        }
+      : preset;
+    setForm(nextPreset);
     setBudgetError('');
-    generatePlan(preset, false, { skipConfirm: true });
+    generatePlan(nextPreset, false, { skipConfirm: true });
   }
 
   const plan = data?.plan;
@@ -779,35 +840,30 @@ export default function App() {
   const imCart = data?.imCart;
   const anyApproving = approving.food || approving.im;
   const serverModes = useMemo(
-    () =>
-      data?.serverModes || {
-        food: health?.mcp?.food?.mode || 'simulated',
-        im: health?.mcp?.im?.mode || 'simulated',
-      },
-    [data?.serverModes, health?.mcp?.food?.mode, health?.mcp?.im?.mode],
+    () => ({
+      food: health?.mcp?.food?.mode || data?.serverModes?.food || 'simulated',
+      im: health?.mcp?.im?.mode || data?.serverModes?.im || 'simulated',
+    }),
+    [data?.serverModes?.food, data?.serverModes?.im, health?.mcp?.food?.mode, health?.mcp?.im?.mode],
   );
-  const imTraceErr = [...trace]
+  const latestImUpdateTrace = [...trace]
     .reverse()
-    .find(
-      (t) =>
-        t.server === 'im' &&
-        t.tool === 'update_cart' &&
-        serverModes.im === 'live' &&
-        t.mode === 'simulated-fallback',
-    );
-  const foodTraceErr = [...trace]
+    .find((t) => t.server === 'im' && t.tool === 'update_cart');
+  const latestFoodUpdateTrace = [...trace]
     .reverse()
-    .find(
-      (t) =>
-        t.server === 'food' &&
-        t.tool === 'update_food_cart' &&
-        serverModes.food === 'live' &&
-        t.mode === 'simulated-fallback',
-    );
+    .find((t) => t.server === 'food' && t.tool === 'update_food_cart');
+  const imTraceErr =
+    serverModes.im === 'live' && latestImUpdateTrace?.mode === 'simulated-fallback'
+      ? latestImUpdateTrace
+      : null;
+  const foodTraceErr =
+    serverModes.food === 'live' && latestFoodUpdateTrace?.mode === 'simulated-fallback'
+      ? latestFoodUpdateTrace
+      : null;
   const imStageError = imCart?.stageError || imTraceErr?.response?.fallbackError || null;
   const foodStageError =
     foodCart?.stageError ||
-    foodCart?.restaurants?.[0]?.stageError ||
+    foodCart?.restaurants?.find((r) => r.stageError)?.stageError ||
     foodTraceErr?.response?.fallbackError ||
     null;
 
@@ -819,9 +875,12 @@ export default function App() {
 
   const isOverCap = Boolean(plan && plan.grandTotal > plan.budgetCap);
   const barScale = plan ? (isOverCap ? plan.grandTotal : plan.budgetCap) : 1;
-  const foodWidth = plan && barScale > 0 ? Math.min(100, (plan.foodTotal / barScale) * 100) : 0;
+  const foodWidth =
+    plan && barScale > 0 ? Math.max(0, Math.min(100, (plan.foodTotal / barScale) * 100)) : 0;
   const imWidth =
-    plan && barScale > 0 ? Math.min(100 - foodWidth, (plan.instamartTotal / barScale) * 100) : 0;
+    plan && barScale > 0
+      ? Math.max(0, Math.min(100 - foodWidth, (plan.instamartTotal / barScale) * 100))
+      : 0;
   const capMarkerPct = plan && isOverCap ? (plan.budgetCap / plan.grandTotal) * 100 : null;
 
   const numericBph = form.budgetPerHead === '' ? 0 : Number(form.budgetPerHead);
@@ -914,6 +973,7 @@ export default function App() {
                     (isLive ? (
                       <button
                         type="button"
+                        aria-label={`Disconnect ${label}`}
                         className="ml-0.5 cursor-pointer border-l border-rose-border pl-1.5 text-[0.7rem] font-bold text-burgundy-800 underline underline-offset-2 hover:text-burgundy-950 disabled:cursor-not-allowed disabled:opacity-50"
                         disabled={disconnecting[srv]}
                         onClick={() => handleDisconnect(srv)}
@@ -930,6 +990,7 @@ export default function App() {
                       </a>
                     ) : (
                       <a
+                        aria-label={`Connect ${label} via OAuth`}
                         className="ml-0.5 border-l border-rose-border pl-1.5 text-[0.7rem] font-bold text-burgundy-800 underline underline-offset-2 hover:text-burgundy-950"
                         href={`/api/oauth/${srv}/start`}
                         title={`Connect your Swiggy ${SERVER_LABELS[srv]} account via OAuth 2.1 + PKCE`}
@@ -1032,7 +1093,7 @@ export default function App() {
             </div>
             <div className="flex flex-wrap justify-end gap-2 max-lg:justify-start">
               {presets.filter(Boolean).map((p) => {
-                const active = isPresetMatch(form, p);
+                const active = isPresetMatch(form, p, { ignoreDropPoint: addressSource === 'live' });
                 return (
                   <button
                     key={`${p.eventType}-${p.headcount}`}
@@ -1139,14 +1200,14 @@ export default function App() {
                     id="brief-prompt"
                     maxLength={600}
                     aria-describedby="brief-prompt-help"
-                    className="min-h-20.5 w-full resize-y rounded-[11px] border border-rose-strong bg-blush-50 px-3.5 py-3 text-[0.88rem] outline-hidden focus:border-burgundy-700 focus:ring-3 focus:ring-burgundy-700/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-burgundy-700"
+                    className="min-h-20.5 w-full resize-y rounded-[11px] border border-[#a57082] bg-blush-50 px-3.5 py-3 text-[0.88rem] outline-hidden focus:border-burgundy-700 focus:ring-3 focus:ring-burgundy-700/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-burgundy-700"
                     value={form.prompt}
                     onChange={(e) => setForm((prev) => ({ ...prev, prompt: e.target.value }))}
                     placeholder="e.g., 150-person hackathon at Main Audi before 1 PM, ₹200/head cap, 70:30 veg/non-veg, peanut-free..."
                   />
                   <div
                     id="brief-prompt-help"
-                    className="mt-1 flex justify-between text-[0.7rem] text-ink-subtle"
+                    className="mt-1 flex justify-between gap-2 text-[0.7rem] text-ink-subtle"
                   >
                     <span>Click &ldquo;Parse Prompt with Copilot&rdquo; to apply text changes.</span>
                     <span className="font-mono">{form.prompt.length}/600</span>
@@ -1307,7 +1368,7 @@ export default function App() {
                     <div className="col-span-full flex flex-col gap-1.25">
                       <label
                         htmlFor="brief-drop-point"
-                        className="flex items-center justify-between gap-2 text-[0.75rem] font-bold text-ink-muted"
+                        className="flex flex-wrap items-center justify-between gap-2 text-[0.75rem] font-bold text-ink-muted"
                       >
                         <span className="inline-flex items-center gap-1.25">
                           <MapPin size={13} aria-hidden="true" /> Campus Drop Point
@@ -1440,9 +1501,11 @@ export default function App() {
                 </div>
                 <div className="p-5">
                   {!plan ? (
-                    error && !loading ? (
+                    !loading ? (
                       <div className="flex flex-col items-start gap-3 rounded-xl border border-nonveg-border bg-nonveg-bg p-4 text-sm text-nonveg">
-                        <p className="m-0 font-semibold">{error}</p>
+                        <p className="m-0 font-semibold">
+                          {error || 'Could not load the signature hackathon plan. Please retry.'}
+                        </p>
                         <button
                           type="button"
                           className="inline-flex cursor-pointer items-center gap-1.5 rounded-[9px] bg-burgundy-900 px-3.5 py-2 text-[0.8rem] font-bold text-white hover:bg-burgundy-950"
@@ -1537,7 +1600,7 @@ export default function App() {
                           aria-label="Budget allocation"
                           aria-valuemin={0}
                           aria-valuemax={plan.budgetCap}
-                          aria-valuenow={plan.grandTotal}
+                          aria-valuenow={Math.min(plan.grandTotal, plan.budgetCap)}
                           aria-valuetext={`${inr(plan.grandTotal)} of ${inr(plan.budgetCap)} budget (${plan.utilizationPct}% used${isOverCap ? ', over cap' : ''})`}
                           className="relative flex h-3 overflow-visible rounded-full bg-blush-200"
                         >
@@ -1646,7 +1709,7 @@ export default function App() {
                           </div>
                         </div>
                       ) : (
-                        form.allergies.length > 0 && (
+                        plan.input?.allergies?.length > 0 && (
                           <div
                             role="status"
                             className="mt-3 flex items-start gap-1.75 rounded-lg border border-veg-border bg-veg-bg px-2.5 py-2 text-[0.75rem] font-semibold text-veg-ink"
@@ -1657,8 +1720,8 @@ export default function App() {
                               className="mt-0.5 shrink-0"
                             />
                             <div>
-                              0 mock-catalog matches for {form.allergies.join(', ')} — verify live
-                              kitchen allergens before dispatch.
+                              0 mock-catalog matches for {plan.input.allergies.join(', ')} — verify
+                              live kitchen allergens before dispatch.
                             </div>
                           </div>
                         )
@@ -1768,7 +1831,7 @@ export default function App() {
                                 {item.quantity} {item.unitLabel} × {inr(item.unitPrice)} (
                                 {item.unitsCovered} units) · HSN {item.hsn} ·{' '}
                                 {Math.round(item.gstRate * 100)}% GST
-                                <span className="ml-1.5 text-[0.68rem] opacity-65">
+                                <span className="ml-1.5 text-[0.68rem] text-ink-subtle">
                                   · {item.spinId}
                                 </span>
                               </div>
@@ -1816,7 +1879,11 @@ export default function App() {
                           <span className="shrink-0 font-mono">{inr(imCart.bill.handlingFee)}</span>
                         </div>
                         <div className="flex justify-between gap-3 text-ink-muted">
-                          <span>Delivery Fee (free ≥ ₹999)</span>
+                          <span>
+                            {imCart.dataSource === 'live'
+                              ? 'Delivery Fee (Swiggy live)'
+                              : 'Delivery Fee (free ≥ ₹999)'}
+                          </span>
                           <span className="shrink-0 font-mono">
                             {imCart.bill.deliveryFee === 0 ? 'FREE' : inr(imCart.bill.deliveryFee)}
                           </span>
@@ -1829,7 +1896,11 @@ export default function App() {
                     </div>
 
                     <ApprovePanel
-                      serverMode={serverModes.im}
+                      serverMode={
+                        imCart.dataSource !== 'live' && serverModes.im === 'live'
+                          ? 'simulated-fallback'
+                          : serverModes.im
+                      }
                       approval={approvals.im}
                       confirmed={confirmed.im}
                       onConfirm={(v) => setConfirmed((c) => ({ ...c, im: v }))}
@@ -2002,7 +2073,7 @@ export default function App() {
                                       {item.quantity} {item.quantity === 1 ? 'box' : 'boxes'} ×{' '}
                                       {inr(item.price)}
                                     </span>
-                                    <span className="text-[0.68rem] opacity-65">
+                                    <span className="text-[0.68rem] text-ink-subtle">
                                       · {item.menuItemId}
                                     </span>
                                     {item.allergens?.length > 0 && (
@@ -2026,24 +2097,34 @@ export default function App() {
                             ))}
                           </div>
 
-                          {isSeq && idx === 1 && !kApproved && rest.stageStatus !== 'staged' && (
-                            <div className="mt-1 flex flex-col gap-1.5 rounded-[9px] border border-dashed border-rose-strong bg-blush-50 px-3 py-2">
-                              <div className="text-[0.72rem] text-ink-muted">
-                                Swiggy Food holds 1 restaurant per cart — place Kitchen 1 first, then
-                                stage Kitchen 2 so Kitchen 1 isn’t overwritten.
+                          {isSeq &&
+                            !kApproved &&
+                            (rest.stageStatus === 'error' ||
+                              (idx === 1 && rest.stageStatus !== 'staged')) && (
+                              <div className="mt-1 flex flex-col gap-1.5 rounded-[9px] border border-dashed border-rose-strong bg-blush-50 px-3 py-2">
+                                <div className="text-[0.72rem] text-ink-muted">
+                                  Swiggy Food holds 1 restaurant per cart — place Kitchen 1 first,
+                                  then stage Kitchen 2 so Kitchen 1 isn’t overwritten.
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={
+                                    (idx === 1 && !k1Done) ||
+                                    stagingKitchen === idx ||
+                                    loading ||
+                                    anyApproving
+                                  }
+                                  onClick={() => handleStageFoodKitchen(idx)}
+                                  className="inline-flex cursor-pointer items-center justify-center rounded-lg border border-burgundy-900 bg-white px-3 py-1.5 text-[0.76rem] font-bold text-burgundy-900 transition hover:bg-blush-100 disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                  {stagingKitchen === idx
+                                    ? `Staging Kitchen ${idx + 1}...`
+                                    : rest.stageStatus === 'error'
+                                      ? `Retry Stage Kitchen ${idx + 1} in Swiggy Food Cart`
+                                      : `Stage Kitchen ${idx + 1} in Swiggy Food Cart`}
+                                </button>
                               </div>
-                              <button
-                                type="button"
-                                disabled={!k1Done || stagingKitchen === 1}
-                                onClick={() => handleStageFoodKitchen(1)}
-                                className="inline-flex cursor-pointer items-center justify-center rounded-lg border border-burgundy-900 bg-white px-3 py-1.5 text-[0.76rem] font-bold text-burgundy-900 transition hover:bg-blush-100 disabled:cursor-not-allowed disabled:opacity-50"
-                              >
-                                {stagingKitchen === 1
-                                  ? 'Staging Kitchen 2...'
-                                  : 'Stage Kitchen 2 in Swiggy Food Cart'}
-                              </button>
-                            </div>
-                          )}
+                            )}
                         </div>
                         );
                       })}
@@ -2058,11 +2139,19 @@ export default function App() {
                           <span className="shrink-0 font-mono">{inr(foodCart.bill.packaging)}</span>
                         </div>
                         <div className="flex justify-between gap-3 text-ink-muted">
-                          <span>Restaurant GST (5% SAC 996331, on food + packaging)</span>
+                          <span>
+                            {foodCart.dataSource === 'live'
+                              ? 'Restaurant GST (Swiggy live)'
+                              : 'Restaurant GST (5% SAC 996331, on food + packaging)'}
+                          </span>
                           <span className="shrink-0 font-mono">{inr(foodCart.bill.gst)}</span>
                         </div>
                         <div className="flex justify-between gap-3 text-ink-muted">
-                          <span>Delivery Fee (simulated CAMPUSBULK, waived ≥ ₹5K / kitchen)</span>
+                          <span>
+                            {foodCart.dataSource === 'live'
+                              ? 'Delivery Fee (Swiggy live)'
+                              : 'Delivery Fee (simulated CAMPUSBULK, waived ≥ ₹5K / kitchen)'}
+                          </span>
                           <span className="shrink-0 font-mono">
                             {foodCart.bill.deliveryFee === 0
                               ? 'FREE'
@@ -2086,16 +2175,31 @@ export default function App() {
 
                     {foodCart.sequentialStaging && foodCart.restaurants.length > 1 ? (
                       (() => {
+                        const effectiveFoodMode =
+                          foodCart.dataSource !== 'live' && serverModes.food === 'live'
+                            ? 'simulated-fallback'
+                            : serverModes.food;
                         const activeIdx = foodCart.restaurants.findIndex(
                           (r, idx) =>
                             r.stageStatus === 'staged' && !approvals?.foodKitchens?.[idx]?.approved,
                         );
+                        const k1Done = Boolean(approvals?.foodKitchens?.[0]?.approved);
+                        if (activeIdx < 0 && k1Done && !approvals.food) {
+                          return (
+                            <div
+                              role="status"
+                              className="border-t border-blush-200 bg-blush-50 px-5 py-3.5 text-[0.8rem] font-semibold text-burgundy-900"
+                            >
+                              Kitchen 1 ordered — click &ldquo;Stage Kitchen 2 in Swiggy Food Cart&rdquo; above to continue.
+                            </div>
+                          );
+                        }
                         const idx = activeIdx >= 0 ? activeIdx : 0;
                         const activeKitchen = foodCart.restaurants[idx];
                         const kApproval = approvals?.foodKitchens?.[idx];
                         return (
                           <ApprovePanel
-                            serverMode={serverModes.food}
+                            serverMode={effectiveFoodMode}
                             approval={approvals.food || kApproval}
                             confirmed={confirmed.food}
                             onConfirm={(v) => setConfirmed((c) => ({ ...c, food: v }))}
@@ -2129,7 +2233,11 @@ export default function App() {
                       })()
                     ) : (
                       <ApprovePanel
-                        serverMode={serverModes.food}
+                        serverMode={
+                          foodCart.dataSource !== 'live' && serverModes.food === 'live'
+                            ? 'simulated-fallback'
+                            : serverModes.food
+                        }
                         approval={approvals.food}
                         confirmed={confirmed.food}
                         onConfirm={(v) => setConfirmed((c) => ({ ...c, food: v }))}

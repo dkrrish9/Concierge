@@ -210,7 +210,7 @@ function parseLiveImCartResponse(rawResult) {
     }
   }
 
-  const reducedBySpin = {};
+  const reducedBySpin = Object.create(null);
   for (const r of payload?.reducedQuantityItems || []) {
     if (r?.spinId) {
       reducedBySpin[String(r.spinId)] = {
@@ -221,7 +221,7 @@ function parseLiveImCartResponse(rawResult) {
     }
   }
 
-  const itemsBySpin = {};
+  const itemsBySpin = Object.create(null);
   const rawItems = Array.isArray(payload?.items) ? payload.items : [];
   for (const it of rawItems) {
     const spinId = it?.spinId || it?.spin_id;
@@ -775,17 +775,34 @@ async function stageCartsAndSync(
           let clampedCount = 0;
           result.imCart.items = result.imCart.items.map((item) => {
             const match = readback.itemsBySpin[item.spinId];
-            if (!match) return item;
             const plannedQuantity = item.quantity;
+            if (!match) {
+              if (plannedQuantity > 0) clampedCount += 1;
+              return {
+                ...item,
+                plannedQuantity,
+                actualCartQty: 0,
+                quantity: 0,
+                unitsCovered: 0,
+                lineSubtotal: 0,
+                gstAmount: 0,
+                lineTotal: 0,
+                actualLineTotal: 0,
+                reducedReason: 'Unavailable in live Swiggy Instamart cart',
+              };
+            }
             if (match.quantity < plannedQuantity) clampedCount += 1;
             return {
               ...item,
               plannedQuantity,
               actualCartQty: match.quantity,
               quantity: match.quantity,
+              unitsCovered: match.quantity * item.packSize,
               unitLabel: match.itemVariant || item.unitLabel,
               unitPrice: match.unitPrice || item.unitPrice,
               lineSubtotal: match.lineTotal,
+              gstAmount: 0,
+              lineTotal: match.lineTotal,
               actualLineTotal: match.lineTotal,
               reducedReason: match.reducedReason || null,
             };
@@ -851,6 +868,10 @@ async function stageCartsAndSync(
     result.plan.grandTotal = result.plan.foodTotal + result.plan.instamartTotal;
     result.plan.buffer = result.plan.budgetCap - result.plan.grandTotal;
     result.plan.withinBudget = result.plan.buffer >= 0;
+    result.plan.overBudgetReason =
+      result.plan.buffer < 0
+        ? `Live Swiggy cart total (₹${result.plan.grandTotal.toLocaleString('en-IN')}) exceeds the ₹${result.plan.budgetCap.toLocaleString('en-IN')} cap by ₹${Math.abs(result.plan.buffer).toLocaleString('en-IN')}.`
+        : null;
     result.plan.perHeadActual =
       Math.round((result.plan.grandTotal / result.plan.headcount) * 100) / 100;
     result.plan.utilizationPct =
@@ -988,6 +1009,19 @@ export async function orchestrateConciergePlan(rawInput = {}, options = {}) {
     usePrompt && sanitizedPrompt
       ? parsePromptFallback(sanitizedPrompt, { ...safeRaw, prompt: sanitizedPrompt })
       : { ...safeRaw, prompt: sanitizedPrompt };
+  if (usePrompt && sanitizedPrompt) {
+    const explicitlyClears =
+      /\b(?:no|zero|without)\s+allerg(?:y|ies|ens)|no\s+exclusions?\b|\b(?:allergen|allergy)[\s-]*free\b/i.test(
+        sanitizedPrompt,
+      );
+    if (explicitlyClears) {
+      candidateInput.allergies = [];
+    } else if (Array.isArray(safeRaw.allergies) && safeRaw.allergies.length) {
+      const prior = safeRaw.allergies.map((a) => String(a).trim().toLowerCase()).filter(Boolean);
+      const parsed = Array.isArray(candidateInput.allergies) ? candidateInput.allergies : [];
+      candidateInput.allergies = [...new Set([...prior, ...parsed])];
+    }
+  }
   if (usePrompt && sanitizedPrompt && typeof safeRaw.campusDropPoint === 'string') {
     const rawDrop = safeRaw.campusDropPoint.trim();
     const matchesLive =
@@ -1126,6 +1160,7 @@ export async function orchestrateConciergePlan(rawInput = {}, options = {}) {
         .sort((a, b) => a.priority - b.priority || a.idx - b.idx);
 
       const outputs = new Array(calls.length);
+      let computeFailedThisTurn = false;
       for (const { call, idx } of order) {
         const toolStarted = Date.now();
         let output;
@@ -1210,6 +1245,8 @@ export async function orchestrateConciergePlan(rawInput = {}, options = {}) {
               imDataSource: computed.imCart.dataSource,
             };
           } catch (err) {
+            computeFailedThisTurn = true;
+            staged = false;
             output = { error: sanitizeError(err?.message, apiKey) };
           }
         } else if (call.name === 'stage_dual_carts') {
@@ -1217,6 +1254,10 @@ export async function orchestrateConciergePlan(rawInput = {}, options = {}) {
             output = {
               error:
                 'stage_dual_carts requires confirmSeparateCarts: true so Food and Instamart carts remain separate.',
+            };
+          } else if (computeFailedThisTurn) {
+            output = {
+              error: 'Plan computation failed in this turn; fix parameters before staging carts.',
             };
           } else {
             if (!computed) {

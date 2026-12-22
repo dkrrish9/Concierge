@@ -59,6 +59,7 @@ function formatTimestamp(ts) {
     minute: '2-digit',
     second: '2-digit',
     hour12: false,
+    hourCycle: 'h23',
   });
 }
 
@@ -66,11 +67,17 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
   const [filter, setFilter] = useState('all');
   const [expanded, setExpanded] = useState({});
   const [copiedId, setCopiedId] = useState(null);
-  const copyEntry = async (entry, payload) => {
+  const copyTimerRef = useRef(null);
+  useEffect(() => () => clearTimeout(copyTimerRef.current), []);
+  const copyEntry = async (uid, payload) => {
     try {
       await navigator.clipboard.writeText(safeStringify(payload));
-      setCopiedId(entry.id);
-      setTimeout(() => setCopiedId((cur) => (cur === entry.id ? null : cur)), 1500);
+      clearTimeout(copyTimerRef.current);
+      setCopiedId(uid);
+      copyTimerRef.current = setTimeout(
+        () => setCopiedId((cur) => (cur === uid ? null : cur)),
+        1500,
+      );
     } catch {
       // Clipboard blocked
     }
@@ -82,7 +89,21 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
 
   onCloseRef.current = onClose;
 
-  const traceSignature = trace.length === 0 ? '' : String(trace[0]?.id ?? '');
+  const traceWithKeys = useMemo(() => {
+    const seen = new Map();
+    return trace.map((entry, idx) => {
+      const base = entry.id != null && entry.id !== '' ? String(entry.id) : `idx-${idx}`;
+      const count = seen.get(base) || 0;
+      seen.set(base, count + 1);
+      const uid = count === 0 ? base : `${base}-${count}`;
+      return { entry, uid };
+    });
+  }, [trace]);
+
+  const traceSignature =
+    traceWithKeys.length === 0
+      ? ''
+      : `${traceWithKeys[0].uid}|${trace[0]?.timestamp ?? ''}|${trace[0]?.tool ?? ''}`;
 
   useEffect(() => {
     setExpanded({});
@@ -139,31 +160,42 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
   }, [open, triggerRef]);
 
   const filtered = useMemo(
-    () => (filter === 'all' ? trace : trace.filter((t) => t.server === filter)),
-    [filter, trace],
+    () => (filter === 'all' ? traceWithKeys : traceWithKeys.filter(({ entry }) => entry.server === filter)),
+    [filter, traceWithKeys],
   );
 
   if (!open) return null;
 
   const liveCount = trace.filter((t) => t.mode === 'live').length;
-  const simCount = trace.length - liveCount;
+  const fallbackCount = trace.filter(
+    (t) => t.mode === 'fallback' || t.mode === 'simulated-fallback',
+  ).length;
+  const simCount = trace.length - liveCount - fallbackCount;
   let summaryLabel = 'Simulated';
   let summaryClass = MODE_BADGE.simulated;
-  if (liveCount > 0 && simCount === 0) {
+  if (trace.length === 0) {
+    summaryLabel = null;
+  } else if (liveCount > 0 && fallbackCount === 0 && simCount === 0) {
     summaryLabel = 'Live';
     summaryClass = MODE_BADGE.live;
+  } else if (liveCount === 0 && fallbackCount > 0) {
+    summaryLabel = 'Simulated fallback';
+    summaryClass = MODE_BADGE['simulated-fallback'];
   } else if (liveCount > 0) {
-    summaryLabel = `${liveCount} live · ${simCount} sim`;
+    const parts = [`${liveCount} live`];
+    if (fallbackCount > 0) parts.push(`${fallbackCount} fallback`);
+    if (simCount > 0) parts.push(`${simCount} sim`);
+    summaryLabel = parts.join(' · ');
     summaryClass = MODE_BADGE['simulated-fallback'];
   }
 
-  const allExpanded = filtered.length > 0 && filtered.every((entry) => Boolean(expanded[entry.id]));
-  const toggle = (id) => setExpanded((prev) => ({ ...prev, [id]: !prev[id] }));
+  const allExpanded = filtered.length > 0 && filtered.every(({ uid }) => Boolean(expanded[uid]));
+  const toggle = (uid) => setExpanded((prev) => ({ ...prev, [uid]: !prev[uid] }));
   const toggleAll = () => {
     setExpanded((prev) => {
       const next = { ...prev };
-      for (const entry of filtered) {
-        next[entry.id] = !allExpanded;
+      for (const { uid } of filtered) {
+        next[uid] = !allExpanded;
       }
       return next;
     });
@@ -185,13 +217,15 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
         className="flex h-full w-[min(620px,96vw)] flex-col bg-trace-bg text-trace-ink shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between gap-3 border-b border-white/12 px-5 py-4">
-          <h2 id="trace-drawer-title" className="m-0 flex flex-wrap items-center gap-2 text-base font-bold">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-white/12 px-5 py-4">
+          <h2 id="trace-drawer-title" className="m-0 flex min-w-0 flex-wrap items-center gap-2 text-base font-bold">
             <Terminal size={17} aria-hidden="true" />
             MCP JSON-RPC Trace
-            <span className={`rounded-full px-2 py-0.5 text-[0.68rem] font-bold ${summaryClass}`}>
-              {summaryLabel}
-            </span>
+            {summaryLabel && (
+              <span className={`rounded-full px-2 py-0.5 text-[0.68rem] font-bold ${summaryClass}`}>
+                {summaryLabel}
+              </span>
+            )}
             <span className="rounded-full bg-white/20 px-2 py-0.5 font-mono text-[0.7rem]">
               {trace.length}
             </span>
@@ -232,7 +266,7 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
           <button
             type="button"
             disabled={filtered.length === 0}
-            className="cursor-pointer rounded-full border border-white/20 px-2.5 py-1 text-[0.72rem] font-semibold text-trace-muted transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-45"
+            className="shrink-0 cursor-pointer whitespace-nowrap rounded-full border border-white/20 px-2.5 py-1 text-[0.72rem] font-semibold text-trace-muted transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-45"
             onClick={toggleAll}
           >
             {allExpanded ? 'Collapse All' : 'Expand All'}
@@ -247,9 +281,9 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
                 : `No ${activeFilterLabel} tool calls recorded yet for this plan.`}
             </p>
           ) : (
-            filtered.map((entry) => {
-              const isOpen = Boolean(expanded[entry.id]);
-              const panelId = `trace-panel-${entry.id}`;
+            filtered.map(({ entry, uid }) => {
+              const isOpen = Boolean(expanded[uid]);
+              const panelId = `trace-panel-${uid}`;
               const formattedTime = formatTimestamp(entry.timestamp);
               const payload = {
                 endpoint: entry.endpoint,
@@ -257,20 +291,27 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
                 request: entry.request,
                 response: entry.response,
                 ...(entry.error !== undefined ? { error: entry.error } : {}),
+                ...(entry.priorTurnBeforeFallback ? { priorTurnBeforeFallback: true } : {}),
               };
+              const badgeClass = entry.priorTurnBeforeFallback
+                ? MODE_BADGE['simulated-fallback']
+                : MODE_BADGE[entry.mode] || MODE_BADGE.simulated;
+              const badgeText = entry.priorTurnBeforeFallback
+                ? 'live (pre-fallback)'
+                : entry.mode || 'simulated';
               return (
                 <div
                   className="shrink-0 overflow-hidden rounded-[10px] border border-white/12 bg-white/4"
-                  key={entry.id}
+                  key={uid}
                 >
                   <button
                     type="button"
                     aria-expanded={isOpen}
-                    aria-controls={panelId}
+                    aria-controls={isOpen ? panelId : undefined}
                     className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2.5 text-left text-[0.78rem]"
-                    onClick={() => toggle(entry.id)}
+                    onClick={() => toggle(uid)}
                   >
-                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <span className="flex min-w-0 flex-wrap items-center gap-1.5">
                       {isOpen ? (
                         <ChevronDown size={14} className="shrink-0" aria-hidden="true" />
                       ) : (
@@ -281,54 +322,57 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
                           SERVER_TAG[entry.server] || 'bg-trace-tag-sim-bg text-trace-tag-sim-ink'
                         }`}
                       >
-                        {SERVER_LABEL[entry.server] || entry.server}
+                        {SERVER_LABEL[entry.server] || entry.server || 'UNKNOWN'}
                       </span>
                       <span className="break-all font-mono font-semibold text-white">
                         {entry.tool || entry.method || 'call'}
                       </span>
-                      <span
-                        className={`rounded-[5px] px-1.5 py-0.5 text-[0.67rem] font-bold uppercase ${
-                          MODE_BADGE[entry.mode] || MODE_BADGE.simulated
-                        }`}
-                      >
-                        {entry.mode}
+                      <span className={`rounded-[5px] px-1.5 py-0.5 text-[0.67rem] font-bold uppercase ${badgeClass}`}>
+                        {badgeText}
                       </span>
-                    </div>
-                    <div className="flex shrink-0 flex-col items-end gap-0.5 text-right">
+                    </span>
+                    <span className="flex shrink-0 flex-col items-end gap-0.5 text-right">
                       <span className="shrink-0 whitespace-nowrap font-mono text-[0.7rem] text-trace-subtle">
-                        {entry.durationMs} ms
+                        {typeof entry.durationMs === 'number' ? `${entry.durationMs} ms` : '—'}
                       </span>
                       {formattedTime && (
-                        <span className="whitespace-nowrap font-mono text-[0.64rem] text-trace-faint">
+                        <time
+                          dateTime={typeof entry.timestamp === 'string' ? entry.timestamp : undefined}
+                          className="whitespace-nowrap font-mono text-[0.64rem] text-trace-faint"
+                        >
                           {formattedTime}
-                        </span>
+                        </time>
                       )}
-                    </div>
+                    </span>
                   </button>
                   {isOpen && (
-                    <>
+                    <div
+                      id={panelId}
+                      role="region"
+                      aria-label={`JSON payload for ${entry.tool || entry.method || 'call'}`}
+                    >
                       <div className="flex justify-end border-t border-white/10 bg-trace-code px-3 pt-2">
                         <button
                           type="button"
-                          onClick={() => copyEntry(entry, payload)}
+                          onClick={() => copyEntry(uid, payload)}
                           className="inline-flex cursor-pointer items-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-0.5 text-[0.68rem] font-semibold text-trace-muted hover:bg-white/15"
                         >
-                          {copiedId === entry.id ? (
+                          {copiedId === uid ? (
                             <Check size={11} aria-hidden="true" />
                           ) : (
                             <Copy size={11} aria-hidden="true" />
                           )}
-                          {copiedId === entry.id ? 'Copied' : 'Copy JSON'}
+                          {copiedId === uid ? 'Copied' : 'Copy JSON'}
                         </button>
                       </div>
                       <pre
-                        id={panelId}
                         tabIndex={0}
+                        aria-label={`JSON payload for ${entry.tool || entry.method || 'call'}`}
                         className="m-0 max-h-96 overflow-auto whitespace-pre-wrap break-words bg-trace-code px-3 py-2.5 font-mono text-[0.69rem] text-trace-code-ink"
                       >
                         {safeStringify(payload)}
                       </pre>
-                    </>
+                    </div>
                   )}
                 </div>
               );
@@ -336,7 +380,7 @@ export default function TraceDrawer({ open, onClose, trace = [], triggerRef }) {
           )}
         </div>
 
-        <p className="m-0 border-t border-white/8 px-5 py-2.5 text-[0.71rem] text-trace-subtle">
+        <p className="m-0 shrink-0 border-t border-white/8 px-5 py-2.5 text-[0.71rem] text-trace-subtle">
           Review live <code className="font-mono text-trace-muted">get_addresses</code> output before
           sharing screen recordings.
         </p>

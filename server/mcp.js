@@ -922,6 +922,7 @@ async function liveJsonRpcCall(
       });
 
       if (res.status === 429 && attempt < 2) {
+        await res.body?.cancel().catch(() => {});
         const retryHeader = Number(res.headers.get('retry-after'));
         const delayMs =
           Number.isFinite(retryHeader) && retryHeader > 0
@@ -933,6 +934,7 @@ async function liveJsonRpcCall(
       }
 
       if (res.status === 401) {
+        await res.body?.cancel().catch(() => {});
         if (allowAuthRefresh && sess.refreshToken) {
           const refreshed = await refreshAccessToken(server);
           if (refreshed) {
@@ -951,6 +953,7 @@ async function liveJsonRpcCall(
       }
 
       if (res.status === 404 && method !== 'initialize' && hadSession && allowRetry) {
+        await res.body?.cancel().catch(() => {});
         sess.mcpSessionId = null;
         sess.initialized = false;
         await ensureLiveSession(server, { skipQueue: true });
@@ -1015,8 +1018,8 @@ async function ensureLiveSession(server, { skipQueue = false } = {}) {
     },
     { allowRetry: false, skipQueue },
   );
-  sessions[server].initialized = true;
   await sendInitializedNotification(server);
+  sessions[server].initialized = true;
 }
 
 // Simulated handlers follow real Swiggy MCP tool names so trace logs match live wire schemas.
@@ -1187,6 +1190,7 @@ export async function callMcpTool(server, tool, args = {}, trace = []) {
         tool === 'place_food_order' || tool === 'checkout'
           ? {
               ...simResult,
+              ...(server === 'food' ? { orderIds: null } : { orderId: null }),
               mode: 'simulated-fallback',
               status: 'SIMULATED_FALLBACK',
               fallbackError: error,

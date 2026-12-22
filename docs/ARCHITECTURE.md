@@ -8,7 +8,7 @@ Never misrepresent simulated or roadmap functionality as live production behavio
 
 | Capability | Current Status | Exact Ground Truth |
 | :--- | :--- | :--- |
-| Deterministic split, budget cap, GST & invoice math | **Real (in code)** | Computed in `server/planner.js`; verified by `server/*.test.js` (34 tests across 5 suites: planner, api, catalog, gemini, mcp) |
+| Deterministic split, budget cap, GST & invoice math | **Real (in code)** | Computed in `server/planner.js`; verified by `server/*.test.js` (41 tests across 5 suites: planner, api, catalog, gemini, mcp) |
 | Dual isolated carts (no combined checkout) | **Real (in code)** | Separate Food & Instamart state, API routes, checkboxes, and buttons |
 | Human-in-the-loop approval gate | **Real (in code)** | Both `/api/cart/*/approve` routes return HTTP `400` unless strict `humanConfirmed === true` (plus `overBudgetConfirmed === true` when `!plan.withinBudget`) |
 | Natural-language prompt parsing | **Real regex fallback** | `parsePromptFallback()` in `server/planner.js`; runs whenever `usePrompt === true && rawInput.prompt` (even when `GEMINI_API_KEY` is set) |
@@ -33,7 +33,7 @@ Express 5 API (server/index.js, default HOST=127.0.0.1, json limit 16kb)
   │     └── orchestrateConciergePlan() (server/gemini.js)
   │           ├── No GEMINI_API_KEY (or API/loop error) -> runDeterministicPipeline()
   │           └── GEMINI_API_KEY set -> Gemini REST tool-calling loop (max 6 turns, 15s timeout)
-  │                 ├── resolveServerAddress() -> get_addresses in live mode
+  │                 ├── ensureLiveAddressesLoaded() -> get_addresses (live) / resolveServerAddress() (simulated)
   │                 ├── computePlan() (server/planner.js)  [ALL arithmetic]
   │                 └── callMcpTool() (server/mcp.js)      [Food & IM kept isolated]
   ├── POST /api/cart/im/approve   (requireSameOrigin) -> callMcpTool('im', 'checkout', ...)

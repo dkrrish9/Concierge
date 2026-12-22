@@ -500,12 +500,16 @@ test('sequential 2-kitchen Food approval enforces restaurantIndex validation, st
     assert.equal(planJson.foodCart.restaurants[0].stageStatus, 'staged');
     assert.equal(planJson.foodCart.restaurants[1].stageStatus, 'queued');
 
-    // Invalid restaurantIndex values rejected with 400
-    for (const badIdx of [-1, 2, '0', 1.5]) {
+    // Invalid or omitted restaurantIndex values rejected with 400
+    for (const badIdx of [undefined, null, -1, 2, '0', 1.5]) {
+      const payload =
+        badIdx === undefined
+          ? { humanConfirmed: true }
+          : { humanConfirmed: true, restaurantIndex: badIdx };
       const badRes = await fetch(`${baseUrl}/api/cart/food/approve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ humanConfirmed: true, restaurantIndex: badIdx }),
+        body: JSON.stringify(payload),
       });
       assert.equal(badRes.status, 400, `Expected 400 for restaurantIndex=${JSON.stringify(badIdx)}`);
     }
@@ -529,6 +533,8 @@ test('sequential 2-kitchen Food approval enforces restaurantIndex validation, st
     const k1Json = await k1Ok.json();
     assert.equal(k1Json.foodCart.restaurants[0].stageStatus, 'ordered');
     assert.equal(k1Json.approvals.food, null);
+    assert.equal(k1Json.invoicePack.foodInvoices[0].approved, true);
+    assert.equal(k1Json.invoicePack.foodInvoices[1].approved, false);
     assert.equal(placeOrderCount, 1);
 
     // Re-approving Kitchen 1 -> 409 (no double place_food_order)
@@ -570,5 +576,18 @@ test('sequential 2-kitchen Food approval enforces restaurantIndex validation, st
     mcp.disconnectMcp('food');
     mcp.clearLiveSearchCache();
     globalThis.fetch = REAL_FETCH;
+    await REAL_FETCH(`${baseUrl}/api/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        eventType: 'Hackathon',
+        headcount: 150,
+        budgetPerHead: 200,
+        vegPercent: 70,
+        allergies: ['peanuts'],
+        targetTime: '13:00',
+        campusDropPoint: 'addr_campus_audi',
+      }),
+    }).catch(() => {});
   }
 });
