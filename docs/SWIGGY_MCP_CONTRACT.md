@@ -13,13 +13,13 @@ Swiggy splits services into **separate MCP servers** with **separate user sessio
 | Swiggy Dineout MCP | `https://mcp.swiggy.com/dineout` | No (out of MVP scope) |
 | Swiggy Scenes MCP | `https://mcp.swiggy.com/scenes` | No (out of MVP scope) |
 
-**Transport:** Streamable HTTP JSON-RPC 2.0 (`Content-Type: application/json`, `Accept: application/json, text/event-stream`, `Authorization: Bearer <token>`, `protocolVersion: '2025-03-26'`). Sends `notifications/initialized` once after `initialize`, saves `Mcp-Session-Id` only on `res.ok`, resets session and retries once on HTTP `404`, clears the auth session on HTTP `401`, uses a `10s` `AbortSignal.timeout` on MCP/OAuth `fetch()` calls (`3s` on disconnect `DELETE`), and parses SSE chunks incrementally matching JSON-RPC `id`.
+**Transport:** Streamable HTTP JSON-RPC 2.0 (`Content-Type: application/json`, `Accept: application/json, text/event-stream`, `Authorization: Bearer <token>`, `protocolVersion: '2025-03-26'`). Sends `notifications/initialized` once after `initialize`, saves `Mcp-Session-Id` only on `res.ok`, resets session and retries once on HTTP `404`, clears the auth session on HTTP `401`, serializes live requests with `550 ms` pacing and automatic `HTTP 429` retry/backoff (honoring `Retry-After`), caches live search/menu results for 5 minutes, uses a `10s` `AbortSignal.timeout` on MCP/OAuth `fetch()` calls (`3s` on disconnect `DELETE`), and parses SSE chunks incrementally matching JSON-RPC `id`.
 
 ## 2. Authentication: OAuth 2.1 + PKCE + Dynamic Client Registration
 
 Swiggy MCP uses **per-user OAuth 2.1 (phone + OTP)** — **not** a static developer API key. Optionally, pre-issued tokens can be loaded from `SWIGGY_FOOD_ACCESS_TOKEN` / `SWIGGY_IM_ACCESS_TOKEN` (`.trim() || null`; whitespace-only values are ignored).
 
-- Discovery (RFC 8414): `GET https://mcp.swiggy.com/.well-known/oauth-authorization-server` (validates `https:` origin & `issuer` when present)
+- Discovery (RFC 8414): `GET https://mcp.swiggy.com/.well-known/oauth-authorization-server` (live endpoint returns `issuer: "https://mcp.swiggy.com/auth"`; validates `https:` origin `https://mcp.swiggy.com` and accepts `""` or `"/auth"` path)
 - Protected Resource Metadata (RFC 9728): `GET https://mcp.swiggy.com/.well-known/oauth-protected-resource` *(not yet called)*
 - Dynamic Client Registration (RFC 7591): `POST https://mcp.swiggy.com/auth/register` (`grant_types: ['authorization_code']`; caches `clientId` bound to `registeredRedirectUri` and re-registers if `redirect_uri` changes; dedupes concurrent DCR)
 - Authorization Endpoint: `GET https://mcp.swiggy.com/auth/authorize` (`code_challenge_method=S256`, `scope=mcp:tools`; `redirect_uri` built from `OAUTH_REDIRECT_BASE_URL` → `APP_BASE_URL` → allowlisted local `Host` on `PORT`/`5173` → `http://127.0.0.1:${PORT}`; `state` bound to `HttpOnly; SameSite=Lax` cookie `swiggy_oauth_state_<server>` with `Max-Age=600` and `Secure` on `https:`; `pendingPkce` TTL 10 min, max `100` entries; callback compares `expectedState` via `timingSafeEqual`)
@@ -33,14 +33,16 @@ Swiggy MCP uses **per-user OAuth 2.1 (phone + OTP)** — **not** a static develo
 ### Food MCP (`https://mcp.swiggy.com/food` — 20 documented tools)
 
 - **Invoked by `server/gemini.js` / `server/index.js`:**
-  - `get_addresses` *(deterministic pipeline)*
+  - `tools/list` *(live schema inspection via `GET /api/mcp/:server/tools`)*
+  - `get_addresses` *(populates Drop Point dropdown in live mode)*
   - `search_restaurants`
-  - `get_restaurant_menu`
-  - `update_food_cart`
-  - `fetch_food_coupons` *(deterministic pipeline)*
+  - `get_restaurant_menu` *(used when a live `addressId` is selected)*
+  - `search_menu` *(used with `latitude`/`longitude` fallback when account has 0 saved addresses)*
+  - `update_food_cart` *(Option A sequential 2-kitchen staging via `POST /api/cart/food/stage/:index`)*
+  - `fetch_food_coupons` *(simulated pipeline only; skipped during live plan generation to avoid extra `429` pressure)*
   - `place_food_order` *(only on `POST /api/cart/food/approve` with `humanConfirmed: true`)*
 - **Documented by Swiggy, NOT called by prototype yet:**
-  - `create_address`, `delete_address`, `search_menu`, `get_food_cart`, `flush_food_cart`, `apply_food_coupon`, `get_payment_options`, `confirm_order`, `check_payment_status`, `track_food_order`, `get_food_delivery_status` *(doc-check item: verify against live Swiggy manifest — `track_food_order` / `get_food_order_details` are confirmed counterparts)*, `get_food_orders`, `get_food_order_details`, `report_error`
+  - `create_address`, `delete_address`, `get_food_cart`, `flush_food_cart`, `apply_food_coupon`, `get_payment_options`, `confirm_order`, `check_payment_status`, `track_food_order`, `get_food_delivery_status` *(doc-check item: verify against live Swiggy manifest — `track_food_order` / `get_food_order_details` are confirmed counterparts)*, `get_food_orders`, `get_food_order_details`, `report_error`
 
 ### Instamart MCP (`https://mcp.swiggy.com/im` — 16 documented tools)
 
@@ -58,7 +60,15 @@ Swiggy MCP uses **per-user OAuth 2.1 (phone + OTP)** — **not** a static develo
 - **`spinId` / `skuId`**: **Instamart MCP only** (`search_products` → `update_cart` → `checkout`).
 - **`restaurantId` / `menuItemId` (and `variantsV2` / addons on live menus)**: **Food MCP only** — do **not** put `spinId` in Food MCP calls. Local-catalog `tier` is **stripped** before live `search_restaurants` calls.
 
-> **Live schema caveat:** `simulateTool()` in `server/mcp.js` uses simplified JSON payloads for demo display. Real live `tools/call` arguments and responses on `mcp.swiggy.com` (especially `update_food_cart`, `place_food_order`, `update_cart`, and `checkout`) have **not yet been verified against an authenticated session**, and **`tools/list` is not called** yet. On live checkout failure, `mcp.js` degrades to `mode: 'simulated-fallback'` with `status: 'SIMULATED_FALLBACK'` (`approved: false` in `server/index.js`). On live success without an order ID in the response, `orderIds` / `orderId` is returned as `null` with `orderIdWarning` (never fabricated `SWG-*` IDs).
+> **Live schema verification status (verified 22 Dec 2026 on `localhost`):**
+> `tools/list`, `get_addresses`, `search_products`, `update_cart`, `search_restaurants`, `get_restaurant_menu`, `search_menu`, and `update_food_cart` have been **verified live** against authenticated `mcp.swiggy.com/im` and `mcp.swiggy.com/food` sessions and mapped to Swiggy's exact schemas:
+> - `im :: search_products({ addressId | latitude, longitude, query })` → parses `variations[]` (`spinId`, `skuId`, `quantityDescription`, `price.offerPrice`, `maxQuantity`, `maxQuantityMessage`), preferring variants with `maxQuantity > 1`.
+> - `im :: update_cart({ selectedAddressId | latitude, longitude, items: [{ spinId, skuId?, quantity }] })` → 1:1 synced from `billBreakdown` (`Item Total`, `Handling Fee`, `Delivery Partner Fee`, `To Pay`), `cartTotalAmount`, `items[]`, and `reducedQuantityItems[]`.
+> - `food :: search_restaurants({ addressId | latitude, longitude, query })` (`tier` stripped).
+> - `food :: get_restaurant_menu({ addressId, restaurantId, page, pageSize })` (or `search_menu` when using `lat`/`lng`).
+> - `food :: update_food_cart({ restaurantId, restaurantName, addressId | latitude, longitude, cartItems: [{ menu_item_id, quantity }] })` → 1:1 synced from `data.pricing` (`item_total`, `delivery_charge`, `taxes_and_charges`, `to_pay`, all in **rupees**) and `data.offers` (`coupon_applied`, `coupon_discount`). Food MCP enforces **1 restaurant per cart**, handled via Option A sequential staging (`POST /api/cart/food/stage/:index`).
+> - **Not yet executed live:** `place_food_order` and `checkout` are intentionally untested against live Swiggy to avoid placing real paid orders. On live checkout failure, `mcp.js` degrades to `mode: 'simulated-fallback'` with `status: 'SIMULATED_FALLBACK'` (`approved: false` in `server/index.js`). On live success without an order ID in the response, `orderIds` / `orderId` is returned as `null` with `orderIdWarning` (never fabricated `SWG-*` IDs).
+> - **App mirror note:** Instamart MCP shares the server-side cart (`cartId`) with the Swiggy mobile app (the phone UI may cache an older snapshot until cleared/mutated), whereas Food MCP keeps its own server-side cart (`cart_id`) not mirrored into the mobile app's Food tab.
 
 ## 4. Gemini API Contract (`server/gemini.js`)
 
