@@ -717,8 +717,18 @@ export default function App() {
       if (json.mcp) setHealth((h) => (h ? { ...h, mcp: json.mcp } : h));
       if (json.addresses) setAddresses(json.addresses);
       if (json.addressSource) setAddressSource(json.addressSource);
+      let nextForm = form;
+      if (
+        Array.isArray(json.addresses) &&
+        json.addresses.length > 0 &&
+        !json.addresses.some((a) => a.addressId === form.campusDropPoint)
+      ) {
+        nextForm = { ...form, campusDropPoint: json.addresses[0].addressId };
+        setForm(nextForm);
+      }
       setNoticeTone('success');
       setNotice(`Disconnected ${SERVER_LABELS[server]} MCP session; reverted to simulated mode.`);
+      await generatePlan(nextForm, false, { clearNotice: false, skipConfirm: true });
     } catch (err) {
       setError(`Could not disconnect ${SERVER_LABELS[server]} MCP: ${err.message}`);
     } finally {
