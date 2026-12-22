@@ -282,7 +282,7 @@ export function parseLiveFoodCartResponse(rawResult) {
   };
 }
 
-const GEMINI_TIMEOUT_MS = 15_000;
+const GEMINI_TIMEOUT_MS = 30_000;
 const MAX_ERROR_LEN = 200;
 
 function getGeminiModel() {
