@@ -390,10 +390,12 @@ export async function completeOAuthFlow(server, code, state, expectedState) {
   if (typeof code !== 'string' || !code.trim() || typeof state !== 'string' || !state.length) {
     throw httpError('Missing or invalid OAuth code or state.', 400);
   }
-  if (expectedState !== undefined && expectedState !== null) {
-    if (typeof expectedState !== 'string' || !timingSafeEqualStr(state, expectedState)) {
-      throw httpError('Invalid OAuth state.', 400);
-    }
+  if (
+    typeof expectedState !== 'string' ||
+    !expectedState.length ||
+    !timingSafeEqualStr(state, expectedState)
+  ) {
+    throw httpError('Missing or invalid OAuth state cookie.', 400);
   }
 
   const entry = pendingPkce.get(state);

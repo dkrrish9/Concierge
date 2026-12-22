@@ -323,9 +323,35 @@ async function handleCartApprove(server, req, res, next) {
   }
 
   const label = SERVER_LABELS[server];
+  const isSequential =
+    server === 'food' &&
+    Boolean(foodCart?.sequentialStaging && foodCart.restaurants.length > 1);
+  let restaurantIndex = null;
+  if (isSequential && req.body.restaurantIndex !== undefined) {
+    const idx = req.body.restaurantIndex;
+    if (
+      typeof idx !== 'number' ||
+      !Number.isInteger(idx) ||
+      idx < 0 ||
+      idx >= foodCart.restaurants.length
+    ) {
+      return res.status(400).json({ error: 'Invalid restaurantIndex for sequential Food approval.' });
+    }
+    restaurantIndex = idx;
+  }
+
   if (sessionRef.approvals[server]?.approved === true) {
     return res.status(409).json({
       error: `${label} cart has already been approved for this plan.`,
+    });
+  }
+  if (
+    isSequential &&
+    restaurantIndex !== null &&
+    sessionRef.approvals.foodKitchens?.[restaurantIndex]?.approved === true
+  ) {
+    return res.status(409).json({
+      error: `Food Kitchen ${restaurantIndex + 1} has already been approved for this plan.`,
     });
   }
 
@@ -342,6 +368,16 @@ async function handleCartApprove(server, req, res, next) {
 
   const mcpStatus = getMcpStatus();
   const serverModes = getServerModes(mcpStatus);
+  if (
+    isSequential &&
+    restaurantIndex !== null &&
+    mcpStatus.food.mode === 'live' &&
+    foodCart.restaurants[restaurantIndex]?.stageStatus !== 'staged'
+  ) {
+    return res.status(409).json({
+      error: `Food Kitchen ${restaurantIndex + 1} is not currently staged in the live Swiggy Food cart. Stage it first before approving.`,
+    });
+  }
   const rawResolved = sessionRef.resolvedAddresses?.[server];
   const resolvedAddressId =
     typeof rawResolved === 'string' && rawResolved.trim() ? rawResolved.trim() : null;
@@ -354,13 +390,6 @@ async function handleCartApprove(server, req, res, next) {
   const addressId =
     mcpStatus[server].mode === 'live' ? resolvedAddressId : plan.input.campusDropPoint;
 
-  const isSequential =
-    server === 'food' &&
-    Boolean(foodCart?.sequentialStaging && foodCart.restaurants.length > 1);
-  const restaurantIndex =
-    isSequential && req.body.restaurantIndex !== undefined
-      ? Number(req.body.restaurantIndex)
-      : null;
   const targetRestaurants =
     isSequential && restaurantIndex !== null && foodCart.restaurants[restaurantIndex]
       ? [foodCart.restaurants[restaurantIndex]]
@@ -619,7 +648,14 @@ app.get('/api/oauth/:server/callback', async (req, res) => {
         buildAppRedirect({ oauthError: 'Missing or invalid OAuth code or state parameter.' }),
       );
     }
-    await completeOAuthFlow(server, code, state, expectedState ?? undefined);
+    if (!expectedState) {
+      return res.redirect(
+        buildAppRedirect({
+          oauthError: 'Missing OAuth state cookie. Please restart Connect from this browser.',
+        }),
+      );
+    }
+    await completeOAuthFlow(server, code, state, expectedState);
     res.redirect(buildAppRedirect({ connected: server }));
   } catch (err) {
     res.redirect(buildAppRedirect({ oauthError: err.message }));
@@ -638,6 +674,11 @@ app.post('/api/cart/food/stage/:index', requireSameOrigin, async (req, res, next
     }
     if (!isServerLive('food')) {
       return res.status(400).json({ error: 'Food MCP is not connected.' });
+    }
+    if (sessionRef.approvals?.foodKitchens?.[index]?.approved === true) {
+      return res.status(409).json({
+        error: `Food Kitchen ${index + 1} has already been approved for this plan.`,
+      });
     }
 
     const trace = [];

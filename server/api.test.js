@@ -272,6 +272,216 @@ test('OAuth routes block __proto__/invalid servers with 400 JSON without prototy
     assert.match(cb.headers.get('set-cookie') || '', /Max-Age=0/);
   }
 
+  // Callback without state cookie must reject and clear cookie (MCP-05)
+  const noCookieCb = await fetch(`${baseUrl}/api/oauth/food/callback?code=abc&state=xyz`, {
+    redirect: 'manual',
+  });
+  assert.equal(noCookieCb.status, 302);
+  assert.match(noCookieCb.headers.get('location') || '', /oauthError=Missing\+OAuth\+state\+cookie/);
+  assert.match(noCookieCb.headers.get('set-cookie') || '', /Max-Age=0/);
+
   assert.equal(Object.getPrototypeOf({}), Object.prototype);
   assert.equal(({}).accessToken, undefined);
+});
+
+test('sequential 2-kitchen Food approval enforces restaurantIndex validation, staging gate, and per-kitchen 409 idempotency', async () => {
+  const REAL_FETCH = globalThis.fetch;
+  const mcp = await import('./mcp.js');
+  let placeOrderCount = 0;
+
+  const jsonRes = (body, status = 200, extraHeaders = {}) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json', ...extraHeaders },
+    });
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.startsWith(baseUrl)) {
+      return REAL_FETCH(url, init);
+    }
+    if (init.method === 'DELETE') {
+      return new Response(null, { status: 204 });
+    }
+    if (u.endsWith('/.well-known/oauth-authorization-server')) {
+      return jsonRes({
+        issuer: 'https://mcp.swiggy.com/auth',
+        authorization_endpoint: 'https://mcp.swiggy.com/auth/authorize',
+        token_endpoint: 'https://mcp.swiggy.com/auth/token',
+        registration_endpoint: 'https://mcp.swiggy.com/auth/register',
+      });
+    }
+    if (u.endsWith('/auth/register')) {
+      return jsonRes({ client_id: 'cid-food-seq' });
+    }
+    if (u.endsWith('/auth/token')) {
+      return jsonRes({ access_token: 'tok-food-seq' });
+    }
+    const body = JSON.parse(init.body);
+    if (body.method === 'initialize') {
+      return jsonRes(
+        { jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26' } },
+        200,
+        { 'mcp-session-id': 'sess-food-seq' },
+      );
+    }
+    if (body.method === 'notifications/initialized') {
+      return new Response(null, { status: 202 });
+    }
+    const tool = body.params?.name;
+    const args = body.params?.arguments || {};
+    if (tool === 'get_addresses') {
+      return jsonRes({
+        jsonrpc: '2.0',
+        id: body.id,
+        result: {
+          structuredContent: {
+            addresses: [
+              { id: 'addr_seq_1', addressLine: 'Main Auditorium', annotation: 'Campus', lat: 12.93, lng: 77.61 },
+            ],
+          },
+        },
+      });
+    }
+    if (tool === 'search_restaurants') {
+      return jsonRes({
+        jsonrpc: '2.0',
+        id: body.id,
+        result: {
+          structuredContent: {
+            restaurants: [
+              { id: 'r_seq_1', name: 'Seq Kitchen 1', cuisines: ['Biryani'], availabilityStatus: 'OPEN' },
+              { id: 'r_seq_2', name: 'Seq Kitchen 2', cuisines: ['Thali'], availabilityStatus: 'OPEN' },
+            ],
+          },
+        },
+      });
+    }
+    if (tool === 'get_restaurant_menu') {
+      const p = args.restaurantId;
+      return jsonRes({
+        jsonrpc: '2.0',
+        id: body.id,
+        result: {
+          structuredContent: {
+            items: [
+              { id: `${p}_v`, name: 'Veg Box', price: 140, isVeg: true, inStock: true },
+              { id: `${p}_nv`, name: 'Non-Veg Box', price: 170, isVeg: false, inStock: true },
+            ],
+          },
+        },
+      });
+    }
+    if (tool === 'update_food_cart') {
+      return jsonRes({
+        jsonrpc: '2.0',
+        id: body.id,
+        result: {
+          structuredContent: {
+            data: {
+              cart_id: `fc_${args.restaurantId}`,
+              item_count: args.cartItems.reduce((s, i) => s + i.quantity, 0),
+              pricing: { item_total: 10000, delivery_charge: 0, taxes_and_charges: 500, to_pay: 10500 },
+            },
+          },
+        },
+      });
+    }
+    if (tool === 'place_food_order') {
+      placeOrderCount += 1;
+      return jsonRes({
+        jsonrpc: '2.0',
+        id: body.id,
+        result: { structuredContent: { orderIds: [`LIVE-ORD-${placeOrderCount}`] } },
+      });
+    }
+    return jsonRes({ error: `unexpected tool: ${tool}` }, 500);
+  };
+
+  try {
+    const { state } = await mcp.startOAuthFlow('food', `${baseUrl}/api/oauth/food/callback`);
+    await mcp.completeOAuthFlow('food', 'code-seq', state, state);
+
+    const planRes = await fetch(`${baseUrl}/api/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...DEFAULT_PRESET, campusDropPoint: 'addr_seq_1' }),
+    });
+    assert.equal(planRes.status, 200);
+    const planJson = await planRes.json();
+    assert.equal(planJson.foodCart.sequentialStaging, true);
+    assert.equal(planJson.foodCart.restaurants[0].stageStatus, 'staged');
+    assert.equal(planJson.foodCart.restaurants[1].stageStatus, 'queued');
+
+    // Invalid restaurantIndex values rejected with 400
+    for (const badIdx of [-1, 2, '0', 1.5]) {
+      const badRes = await fetch(`${baseUrl}/api/cart/food/approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ humanConfirmed: true, restaurantIndex: badIdx }),
+      });
+      assert.equal(badRes.status, 400, `Expected 400 for restaurantIndex=${JSON.stringify(badIdx)}`);
+    }
+
+    // Kitchen 2 is still queued -> approving it must return 409
+    const k2Queued = await fetch(`${baseUrl}/api/cart/food/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ humanConfirmed: true, restaurantIndex: 1 }),
+    });
+    assert.equal(k2Queued.status, 409);
+    assert.equal(placeOrderCount, 0);
+
+    // Approve Kitchen 1 -> 200, ordered
+    const k1Ok = await fetch(`${baseUrl}/api/cart/food/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ humanConfirmed: true, restaurantIndex: 0 }),
+    });
+    assert.equal(k1Ok.status, 200);
+    const k1Json = await k1Ok.json();
+    assert.equal(k1Json.foodCart.restaurants[0].stageStatus, 'ordered');
+    assert.equal(k1Json.approvals.food, null);
+    assert.equal(placeOrderCount, 1);
+
+    // Re-approving Kitchen 1 -> 409 (no double place_food_order)
+    const k1Dup = await fetch(`${baseUrl}/api/cart/food/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ humanConfirmed: true, restaurantIndex: 0 }),
+    });
+    assert.equal(k1Dup.status, 409);
+    assert.equal(placeOrderCount, 1);
+
+    // Re-staging already-approved Kitchen 1 -> 409
+    const restageK1 = await fetch(`${baseUrl}/api/cart/food/stage/0`, { method: 'POST' });
+    assert.equal(restageK1.status, 409);
+
+    // Stage Kitchen 2 -> 200, then approve Kitchen 2 -> 200 & approvals.food.approved === true
+    const stageK2 = await fetch(`${baseUrl}/api/cart/food/stage/1`, { method: 'POST' });
+    assert.equal(stageK2.status, 200);
+
+    const k2Ok = await fetch(`${baseUrl}/api/cart/food/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ humanConfirmed: true, restaurantIndex: 1 }),
+    });
+    assert.equal(k2Ok.status, 200);
+    const k2Json = await k2Ok.json();
+    assert.equal(k2Json.approvals.food.approved, true);
+    assert.equal(placeOrderCount, 2);
+
+    // Re-approving Kitchen 2 -> 409
+    const k2Dup = await fetch(`${baseUrl}/api/cart/food/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ humanConfirmed: true, restaurantIndex: 1 }),
+    });
+    assert.equal(k2Dup.status, 409);
+    assert.equal(placeOrderCount, 2);
+  } finally {
+    mcp.disconnectMcp('food');
+    mcp.clearLiveSearchCache();
+    globalThis.fetch = REAL_FETCH;
+  }
 });
