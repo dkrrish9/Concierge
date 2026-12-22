@@ -10,7 +10,6 @@ Read the relevant doc before editing code, slides, or demo scripts:
 
 | File | Single Source of Truth For |
 | :--- | :--- |
-| [`AGENT.md`](./AGENT.md) | Competition rules, deadlines (22 Dec 2026), product brief, 5-slide checklist *(local-only, excluded via `.git/info/exclude`)* |
 | [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | Real vs simulated matrix, exact API routes, deterministic math rules, known simplifications |
 | [`docs/SWIGGY_MCP_CONTRACT.md`](./docs/SWIGGY_MCP_CONTRACT.md) | Verified `mcp.swiggy.com` OAuth 2.1 + PKCE + DCR endpoints, real tool names, Gemini REST contract |
 | [`docs/DEMO_AND_FACTS.md`](./docs/DEMO_AND_FACTS.md) | Machine-verified preset totals, illustrative business metrics, "Do Not Claim" table, ~2-min video script |
@@ -19,7 +18,6 @@ Read the relevant doc before editing code, slides, or demo scripts:
 
 ```text
 swiggy/
-├── AGENT.md                        # Competition brief & checklist (local-only; not tracked in git)
 ├── README.md                       # This file
 ├── .env.example                    # Tracked env template (copy to .env)
 ├── package.json                    # Root scripts: install:all, dev, dev:server, dev:client, build, start, test (Node >=24)
@@ -35,7 +33,7 @@ swiggy/
 │   ├── catalog.js                  # Simulated campus addresses, restaurants & Instamart SKUs
 │   ├── mcp.js                      # Dual Swiggy MCP client (OAuth 2.1 + PKCE + DCR) + simulation fallback
 │   ├── gemini.js                   # Gemini REST tool-calling loop + deterministic fallback
-│   └── planner.test.js             # node --test invariants (5 tests; npm test runs server/*.test.js)
+│   └── *.test.js                   # node --test suites: planner, api, catalog, gemini, mcp (34 tests)
 └── client/
     ├── package.json                # react, react-dom, lucide-react; devDeps: vite, @vitejs/plugin-react, tailwindcss, @tailwindcss/vite (Node >=24)
     ├── vite.config.js              # react() + @tailwindcss/vite + dev/preview proxy: /api -> http://127.0.0.1:3001 (changeOrigin: false)

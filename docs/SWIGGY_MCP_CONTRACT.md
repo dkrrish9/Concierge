@@ -45,7 +45,8 @@ Swiggy MCP uses **per-user OAuth 2.1 (phone + OTP)** — **not** a static develo
 ### Instamart MCP (`https://mcp.swiggy.com/im` — 16 documented tools)
 
 - **Invoked by `server/gemini.js` / `server/index.js`:**
-  - `get_addresses` *(deterministic pipeline)*
+  - `tools/list` *(live schema inspection via `GET /api/mcp/:server/tools`)*
+  - `get_addresses` *(populates Drop Point dropdown in live mode)*
   - `search_products`
   - `update_cart`
   - `checkout` *(only on `POST /api/cart/im/approve` with `humanConfirmed: true`)*
